@@ -124,6 +124,12 @@ pub enum ControlCommand {
 	QueryBattery {
 		camera: String,
 	},
+	/// An on-demand sleep probe, triggered by `query/sleep`. The hysteresis
+	/// loop runs in the dispatcher; the verdict is published (retained) on
+	/// `status/sleep`, never on the query topic itself.
+	QuerySleep {
+		camera: String,
+	},
 	/// Re-reading settings. `None` = every family (`query/settings`),
 	/// `Some(f)` = one family (`query/settings/<family>`).
 	QuerySettings {
@@ -170,6 +176,7 @@ impl ControlCommand {
 				topics::control_setting(prefix, cam, family.slug(), leaf)
 			}
 			ControlCommand::QueryBattery { .. } => format!("{prefix}/{cam}/query/battery"),
+			ControlCommand::QuerySleep { .. } => topics::query_sleep(prefix, cam),
 			ControlCommand::QuerySettings { family: None, .. } => {
 				topics::query_settings(prefix, cam)
 			}
@@ -202,6 +209,7 @@ impl ControlCommand {
 			ControlCommand::Setting { camera, .. } => camera,
 			ControlCommand::RejectedSetting { camera, .. } => camera,
 			ControlCommand::QueryBattery { camera } => camera,
+			ControlCommand::QuerySleep { camera } => camera,
 			ControlCommand::QuerySettings { camera, .. } => camera,
 			ControlCommand::QueryPreview { camera } => camera,
 			ControlCommand::QueryPir { camera } => camera,
@@ -435,6 +443,12 @@ fn parse_control_action(camera: &str, action: &str, payload: &str) -> Option<Con
 fn parse_query_action(camera: &str, action: &str) -> Option<ControlCommand> {
 	match action {
 		"battery" => Some(ControlCommand::QueryBattery {
+			camera: camera.to_string(),
+		}),
+		// The payload of `query/sleep` is empty or whatever: the topic alone
+		// is the command (the reserved-token guard upstream already filtered
+		// the `OK`/`FAIL` replies).
+		"sleep" => Some(ControlCommand::QuerySleep {
 			camera: camera.to_string(),
 		}),
 		"preview" => Some(ControlCommand::QueryPreview {
@@ -694,6 +708,23 @@ mod tests {
 		for reply in ["OK", "FAIL"] {
 			assert!(cmd("bairelay/cam1/query/settings", reply).is_none());
 			assert!(cmd("bairelay/cam1/query/settings/pir", reply).is_none());
+		}
+	}
+
+	#[test]
+	fn the_sleep_query_parses_with_any_payload() {
+		for payload in ["", "whatever", "1"] {
+			let got = cmd("bairelay/cam1/query/sleep", payload).expect("se parse");
+			assert!(
+				matches!(got, ControlCommand::QuerySleep { .. }),
+				"{payload:?} must trigger the sleep query: {got:?}"
+			);
+			assert_eq!(got.camera_name(), "cam1");
+			assert_eq!(got.control_topic("bairelay"), "bairelay/cam1/query/sleep");
+		}
+		// The dispatcher's OK/FAIL answer must not re-trigger the probe.
+		for reply in ["OK", "FAIL", "ok", "fail"] {
+			assert!(cmd("bairelay/cam1/query/sleep", reply).is_none());
 		}
 	}
 

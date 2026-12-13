@@ -52,6 +52,17 @@ pub fn status_battery(prefix: &str, cam: &str) -> String {
 	format!("{prefix}/{cam}/status/battery")
 }
 
+/// The sleep-probe verdict of an on-demand query: `awake`, `sleep`, or
+/// `uncertain` (the probe ceiling was reached without a clear verdict):
+/// `{prefix}/{cam}/status/sleep`.
+///
+/// New topic by design, for the on-demand `query/sleep` command only: the
+/// teardown probe stays log-only, and no Home Assistant discovery entity is
+/// declared for this one yet (out of scope of the feature).
+pub fn status_sleep(prefix: &str, cam: &str) -> String {
+	format!("{prefix}/{cam}/status/sleep")
+}
+
 /// Preview image (base64 JPEG): `{prefix}/{cam}/status/preview`
 pub fn status_preview(prefix: &str, cam: &str) -> String {
 	format!("{prefix}/{cam}/status/preview")
@@ -167,6 +178,13 @@ pub fn query_battery(prefix: &str, cam: &str) -> String {
 	format!("{prefix}/{cam}/query/battery")
 }
 
+/// Request an on-demand sleep probe: `{prefix}/{cam}/query/sleep`.
+/// The payload is empty or whatever -- the topic alone is the command.
+/// The verdict is published (retained) on [`status_sleep`].
+pub fn query_sleep(prefix: &str, cam: &str) -> String {
+	format!("{prefix}/{cam}/query/sleep")
+}
+
 /// Request preview snapshot: `{prefix}/{cam}/query/preview`
 pub fn query_preview(prefix: &str, cam: &str) -> String {
 	format!("{prefix}/{cam}/query/preview")
@@ -261,6 +279,7 @@ pub fn subscribe_topics(prefix: &str, cam: &str) -> Vec<String> {
 		format!("{prefix}/{cam}/control/+/+"),
 		// Query topics
 		query_battery(prefix, cam),
+		query_sleep(prefix, cam),
 		query_preview(prefix, cam),
 		query_pir(prefix, cam),
 		query_ptz_preset(prefix, cam),
@@ -334,5 +353,16 @@ mod tests {
 		// every time a session closed.
 		assert_ne!(presence("bairelay", "cam1"), status("bairelay", "cam1"));
 		assert_ne!(presence("bairelay", "cam1"), bridge_status("bairelay"));
+	}
+
+	#[test]
+	fn the_sleep_probe_topics_follow_the_existing_shape() {
+		assert_eq!(query_sleep("bairelay", "cam1"), "bairelay/cam1/query/sleep");
+		assert_eq!(
+			status_sleep("bairelay", "cam1"),
+			"bairelay/cam1/status/sleep"
+		);
+		// The subscription list must carry the trigger, or the command is dead.
+		assert!(subscribe_topics("bairelay", "cam1").contains(&query_sleep("bairelay", "cam1")));
 	}
 }

@@ -95,6 +95,7 @@ fn subscribe_topics_include_ptz_slash_format() {
 	assert!(subs.contains(&"bairelay/cam1/control/ptz/preset".to_string()));
 	assert!(subs.contains(&"bairelay/cam1/control/ptz/assign".to_string()));
 	assert!(subs.contains(&"bairelay/cam1/query/ptz/preset".to_string()));
+	assert!(subs.contains(&"bairelay/cam1/query/sleep".to_string()));
 }
 
 // ── floodlight_tasks topic ────────────────────────────────
@@ -248,10 +249,10 @@ fn query_pir_topic_format() {
 #[test]
 fn subscribe_topics_count() {
 	let subs = bairelay_mqtt::topics::subscribe_topics(PREFIX, "cam1");
-	// // 12 control + 1 settings wildcard + 4 query + 2 settings requests = 19.
+	// // 12 control + 1 settings wildcard + 5 query + 2 settings requests = 20.
 	// // The `control/+/+` wildcard is shared by every family: adding a setting must
 	// // never force a change to the subscription list.
-	assert_eq!(subs.len(), 19);
+	assert_eq!(subs.len(), 20);
 	assert!(subs.contains(&"bairelay/cam1/control/+/+".to_string()));
 	assert!(subs.contains(&"bairelay/cam1/query/settings".to_string()));
 	assert!(subs.contains(&"bairelay/cam1/query/settings/+".to_string()));
@@ -299,5 +300,5 @@ fn legacy_neolink_prefix_subscribe_list_matches_pre_2g_paths() {
 	// // without reconfiguring anything.
 	assert!(subs.contains(&"neolink/cam1/control/+/+".to_string()));
 	assert!(subs.contains(&"neolink/cam1/query/settings".to_string()));
-	assert_eq!(subs.len(), 19);
+	assert_eq!(subs.len(), 20);
 }

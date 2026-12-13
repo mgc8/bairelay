@@ -742,6 +742,40 @@ pub(crate) async fn sleep_probe_once(camera: &dyn CameraDriver) -> bool {
 	classify_sleep_probe_tick(&outcome)
 }
 
+/// Ceiling of one on-demand `query/sleep` dispatch: at most this many
+/// probes before the dispatcher stops and reports its last verdict.
+/// The hysteresis itself only needs [`BATTERY_SLEEP_PROBE_HYSTERESIS`]
+/// consecutive timeouts to declare `Sleep` (or one answer to declare
+/// `Awake`); the ceiling bounds a pathological session that answers
+/// slowly, resets the streak every time, and would otherwise keep the
+/// dispatch (and the wake lock) held for minutes.
+pub(crate) const SLEEP_PROBE_MAX_QUERIES: u32 = 5;
+
+/// Run the hysteresis sleep probe as a bounded loop and return the final
+/// verdict. Same hysteresis as the teardown probe (see
+/// [`advance_sleep_probe_counter`]): one answer is `Awake` immediately,
+/// [`BATTERY_SLEEP_PROBE_HYSTERESIS`] consecutive timeouts (`BATTERY_SLEEP_PROBE_TIMEOUT`
+/// each) declare `Sleep`. When neither verdict lands within
+/// [`SLEEP_PROBE_MAX_QUERIES`] probes, the loop stops and reports
+/// [`SleepProbeVerdict::Uncertain`] — the operator asked a question and
+/// must get an answer, even an honest "not enough evidence".
+pub(crate) async fn sleep_probe_bounded(camera: &dyn CameraDriver) -> SleepProbeVerdict {
+	let mut consecutive_timeouts = 0u32;
+	for _ in 0..SLEEP_PROBE_MAX_QUERIES {
+		let timed_out = sleep_probe_once(camera).await;
+		let (next, verdict) = advance_sleep_probe_counter(
+			consecutive_timeouts,
+			timed_out,
+			BATTERY_SLEEP_PROBE_HYSTERESIS,
+		);
+		consecutive_timeouts = next;
+		if verdict != SleepProbeVerdict::Uncertain {
+			return verdict;
+		}
+	}
+	SleepProbeVerdict::Uncertain
+}
+
 /// Poll `battery_info()` and publish `status/battery_level`.
 ///
 /// Gives up once the camera has refused the command

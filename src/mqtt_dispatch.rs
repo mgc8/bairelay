@@ -13,7 +13,7 @@ use bairelay_mqtt::{topics, SharedMqttClient, StatusPublisher};
 use bairelay_neolink_core::bc_protocol::{CameraDriver, Direction, Error, LightState};
 
 use crate::camera::CameraHandle;
-use crate::camera_tasks::{publish_after_led_write, LedWrite};
+use crate::camera_tasks::{publish_after_led_write, LedWrite, SleepProbeVerdict};
 use crate::status_cache::StatusCache;
 
 pub async fn dispatch_control(
@@ -385,6 +385,30 @@ pub async fn dispatch_control(
 			}
 			Ok(())
 		}
+		ControlCommand::QuerySleep { ref camera } => {
+			// On-demand sleep probe: the same session `QueryBattery` runs
+			// against (the wake lock held above is what forces the connect
+			// when the camera is asleep; a connect that does not come up in
+			// the shared 15 s budget drops the command, as for every other
+			// query), probed with the bounded hysteresis loop.
+			let verdict = crate::camera_tasks::sleep_probe_bounded(&*bc).await;
+			// Same log line style as the teardown probe in `camera.rs`
+			// ("Sleep probe at session end"), naming the query here.
+			tracing::info!(
+				camera = %camera,
+				verdict = ?verdict,
+				"Sleep probe on query"
+			);
+			let topic = topics::status_sleep(topic_prefix, camera);
+			let payload = sleep_verdict_payload(verdict);
+			// Retained: the verdict is a state worth re-reading, like every
+			// other `status/*` leaf. Unlike `status/battery` (a raw query
+			// echo), this one describes the camera's radio state.
+			if let Err(e) = mqtt.publish_retained(&topic, payload.as_bytes()).await {
+				tracing::warn!(camera = %camera, error = %e, "QuerySleep publish failed");
+			}
+			Ok(())
+		}
 		ControlCommand::QuerySettings { family, .. } => {
 			// Re-read on explicit request. Each family is a camera
 			// command — on a battery doorbell, `query/settings` with no
@@ -537,6 +561,17 @@ pub async fn dispatch_control(
 
 	if let Err(e) = result {
 		tracing::warn!(camera = %camera_name, command = %reply_topic, error = %e, "Control command failed");
+	}
+}
+
+/// The wire value of a sleep-probe verdict on `status/sleep`: the closed
+/// vocabulary the topic documents (`awake` / `sleep` / `uncertain`).
+/// English by construction -- see the crate's published-text guard.
+fn sleep_verdict_payload(verdict: SleepProbeVerdict) -> &'static str {
+	match verdict {
+		SleepProbeVerdict::Awake => "awake",
+		SleepProbeVerdict::Sleep => "sleep",
+		SleepProbeVerdict::Uncertain => "uncertain",
 	}
 }
 
@@ -1450,6 +1485,86 @@ mod tests {
 			.iter()
 			.any(|(t, p, _)| t == "bairelay/cam-qb/status/battery"
 				&& std::str::from_utf8(p).unwrap_or("").contains("42")));
+	}
+
+	/// `QuerySleep` with an answering driver: one probe is enough, the
+	/// verdict `awake` goes out (retained) on `status/sleep`.
+	#[tokio::test]
+	async fn dispatch_query_sleep_publishes_awake_when_answering() {
+		use bairelay_neolink_core::bc::xml::BatteryInfo;
+		let fake = FakeCameraBuilder::new()
+			.with_battery_info(|| {
+				Ok(BatteryInfo {
+					battery_percent: Some(42),
+					..Default::default()
+				})
+			})
+			.build();
+		let (cameras, _fake) = test_cameras_with_fake("cam-qs", fake);
+		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+		dispatch_control(
+			ControlCommand::QuerySleep {
+				camera: "cam-qs".to_string(),
+			},
+			&cameras,
+			&mqtt,
+			"bairelay",
+		)
+		.await;
+		assert!(
+			mock.published()
+				.iter()
+				.any(|(t, p, retained)| t == "bairelay/cam-qs/status/sleep"
+					&& std::str::from_utf8(p).unwrap_or("") == "awake"
+					&& *retained),
+			"an answering camera must publish the retained verdict 'awake'"
+		);
+	}
+
+	/// `QuerySleep` with a driver that never answers: three consecutive
+	/// timeouts (the hysteresis) declare `sleep`, published retained on
+	/// `status/sleep`.
+	#[tokio::test(start_paused = true)]
+	async fn dispatch_query_sleep_publishes_sleep_after_hysteresis() {
+		let fake = FakeCameraBuilder::new().with_battery_info_pending().build();
+		let (cameras, _fake) = test_cameras_with_fake("cam-qsp", fake);
+		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+		let dispatch = dispatch_control(
+			ControlCommand::QuerySleep {
+				camera: "cam-qsp".to_string(),
+			},
+			&cameras,
+			&mqtt,
+			"bairelay",
+		);
+		// The probe timeouts live on the same paused clock: advance past
+		// more than the hysteresis worth of probes (3 x 700 ms) plus margin.
+		let (_, _) = tokio::join!(dispatch, async {
+			tokio::time::advance(Duration::from_secs(10)).await;
+		});
+		assert!(
+			mock.published()
+				.iter()
+				.any(|(t, p, retained)| t == "bairelay/cam-qsp/status/sleep"
+					&& std::str::from_utf8(p).unwrap_or("") == "sleep"
+					&& *retained),
+			"a silent camera must publish the retained verdict 'sleep'"
+		);
+	}
+
+	/// The closed vocabulary of `status/sleep`: exactly the three documented
+	/// words, english, so automations can compare them. `uncertain` is the
+	/// ceiling verdict: under the current hysteresis fold any answer
+	/// declares `Awake` at once, so it is the defensive value, published
+	/// only if the probe ceiling is ever reached without one.
+	#[test]
+	fn sleep_verdict_payload_covers_the_documented_vocabulary() {
+		assert_eq!(sleep_verdict_payload(SleepProbeVerdict::Awake), "awake");
+		assert_eq!(sleep_verdict_payload(SleepProbeVerdict::Sleep), "sleep");
+		assert_eq!(
+			sleep_verdict_payload(SleepProbeVerdict::Uncertain),
+			"uncertain"
+		);
 	}
 
 	/// `QueryBattery` with a driver error — the dispatch still completes,
