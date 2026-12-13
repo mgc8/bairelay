@@ -290,10 +290,10 @@ mod tests {
 		let fake = FakeCameraBuilder::new()
 			.with_battery_info(|| {
 				Ok(BatteryInfo {
-					battery_percent: 50,
-					voltage: 3800,
-					charge_status: "none".into(),
-					low_power: 0,
+					battery_percent: Some(50),
+					voltage: Some(3800),
+					charge_status: Some("none".into()),
+					low_power: Some(0),
 					..Default::default()
 				})
 			})
@@ -302,7 +302,7 @@ mod tests {
 			.await
 			.unwrap();
 		match out {
-			Outcome::Battery { percent, .. } => assert_eq!(percent, 50),
+			Outcome::Battery { percent, .. } => assert_eq!(percent, Some(50)),
 			other => panic!("unexpected: {other:?}"),
 		}
 	}

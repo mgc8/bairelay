@@ -145,7 +145,9 @@ pub enum Outcome {
 		format: String,
 	},
 	Battery {
-		percent: u32,
+		/// `batteryPercent`, clamped to 100. `None` when the camera
+		/// did not print the tag -- never a fabricated zero.
+		percent: Option<u32>,
 		/// Battery voltage in raw integer millivolts. Carried on the wire
 		/// as `BatteryInfo.voltage: i32` (millivolts) by bairelay_neolink_core; we
 		/// preserve it that way so JSON output is stable. Earlier
@@ -153,9 +155,9 @@ pub enum Outcome {
 		/// `3.941000061035156` in `--json` output for some integer-mV
 		/// inputs (f32 → f64 widening). Human formatter divides by 1000
 		/// for the operator-facing volts string.
-		voltage_mv: u32,
-		charge_status: String,
-		low_power: bool,
+		voltage_mv: Option<u32>,
+		charge_status: Option<String>,
+		low_power: Option<bool>,
 	},
 	Floodlight {
 		state: bool,
@@ -862,12 +864,21 @@ fn format_human(outcome: &Outcome) -> (String, String) {
 			charge_status,
 			low_power,
 		} => (
+			// Absent tags print as "?": a missing measurement is shown
+			// as missing, never as a fabricated zero.
 			format!(
-				"Battery: {}% ({:.2} V, charge={}, low_power={})\n",
-				percent,
-				*voltage_mv as f32 / 1000.0,
-				charge_status,
-				low_power
+				"Battery: {} ({}, charge={}, low_power={})\n",
+				percent
+				.map(|p| format!("{}%", p))
+				.unwrap_or_else(|| "?".to_string()),
+				voltage_mv
+				.map(|mv| format!("{:.2} V", mv as f32 / 1000.0))
+				.unwrap_or_else(|| "?".to_string()),
+				charge_status.as_deref().unwrap_or("?"),
+				match low_power {
+					Some(f) => f.to_string(),
+					None => "?".to_string(),
+				}
 			),
 			String::new(),
 		),
@@ -2039,26 +2050,35 @@ mod tests {
 	#[test]
 	fn human_battery() {
 		let r = Outcome::Battery {
-			percent: 87,
-			voltage_mv: 3940,
-			charge_status: "none".into(),
-			low_power: false,
+			percent: Some(87),
+			voltage_mv: Some(3940),
+			charge_status: Some("none".into()),
+			low_power: Some(false),
 		};
 		let (stdout, stderr) = format_success(Mode::Human, &r);
 		assert_eq!(
 			stdout,
 			"Battery: 87% (3.94 V, charge=none, low_power=false)\n"
 		);
+		// An absent measurement prints "?", never a fabricated zero.
+		let r = Outcome::Battery {
+			percent: None,
+			voltage_mv: None,
+			charge_status: None,
+			low_power: None,
+		};
+		let (stdout, _) = format_success(Mode::Human, &r);
+		assert_eq!(stdout, "Battery: ? (?, charge=?, low_power=?)\n");
 		assert_eq!(stderr, "");
 	}
 
 	#[test]
 	fn json_battery_is_single_object() {
 		let r = Outcome::Battery {
-			percent: 87,
-			voltage_mv: 3940,
-			charge_status: "none".into(),
-			low_power: false,
+			percent: Some(87),
+			voltage_mv: Some(3940),
+			charge_status: Some("none".into()),
+			low_power: Some(false),
 		};
 		let (stdout, stderr) = format_success(Mode::Json, &r);
 		let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();

@@ -1429,7 +1429,7 @@ mod tests {
 		let fake = FakeCameraBuilder::new()
 			.with_battery_info(|| {
 				Ok(BatteryInfo {
-					battery_percent: 42,
+					battery_percent: Some(42),
 					..Default::default()
 				})
 			})

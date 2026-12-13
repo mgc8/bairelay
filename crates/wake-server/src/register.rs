@@ -20,6 +20,16 @@ use crate::packet::{decode_discovery, encode_discovery, random_sid};
 use crate::registry::{CameraRegistry, SessionAnchors};
 use crate::WakeServerError;
 
+// SPEC.md sections 2.1.2 / 4 (gap 5): the wake flow documented for
+// BC3.0 cameras is a broadcast on UDP port 2026 with a byte-for-byte
+// UID match (rcli "BC3.0 F.2 wake packet", magic BCWK shared with
+// BCDI discovery). This register server does NOT implement it:
+// the packet layout is not corroborated for this camera model
+// (the spec itself flags it as unobserved statically) and sending
+// unverified bytes on 2026 could confuse firmware that shares the
+// port with BCDI discovery. The burst below is the verified
+// local-register wake path instead. Do not add a 2026 emitter
+// without a confirmation pcap.
 const WAKE_BURST_COUNT: usize = 10;
 const WAKE_BURST_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -301,6 +311,31 @@ async fn handle_connect(
 	c: bairelay_neolink_core::bcudp::xml::C2rC,
 	cancel: &CancellationToken,
 ) {
+	// The "wake" contract this register enforces (field-validated:
+	// confrontation-specs/RAPPORT.md section 6 action 2, capture-udp/
+	// OBSERVATIONS.md section 2.3):
+	//
+	// - This bridge CANNOT wake a sleeping camera on demand. The
+	//   discovery broadcast on ports 2015/2018 does not reach a
+	//   deep-sleeping camera (OBS section 2.3: five probe attempts,
+	//   no answer, no wake), and the UDP 2026 "BC3.0 F.2" wake
+	//   documented by rcli/SPEC is untested here and deliberately not
+	//   emitted (see the comment on WAKE_BURST_COUNT). A `C2R_C` whose
+	//   camera never announced itself is therefore refused below
+	//   (`R2C_C_R` rsp -1, "no live UDP path", see
+	//   `refusal_explanation`): no address may be invented and no
+	//   wake packet may be sent to a peer that was never heard from.
+	//
+	// - Wake detection is passive: when the camera wakes by itself
+	//   (button press, alarm, schedule) it registers on this port --
+	//   `D2R_HB` beats and the `0x31` event announcements -- and that
+	//   registration is what tells the bridge the camera is awake.
+	//   Only after that does a `C2R_C` find a fresh entry and the
+	//   R2D_C wake burst below run toward the (now awake) camera.
+	//
+	// In short: detect, don't summon. Do not treat a "wake timeout"
+	// as a connection error -- the camera simply is not coming until
+	// it decides to announce itself.
 	debug!(%src, uid = %c.uid, cid = c.cid, "C2R_C");
 	// Tokio's `Instant::now()` honours `tokio::time::pause` / `advance`,
 	// which lets unit tests drive stale-eviction without sleeping.

@@ -504,43 +504,25 @@ async fn publish_wifi(out: &mut Sink<'_>, cfg: &WifiSignal) {
 /// The bonus states of frame 253. No JSON for this family:
 /// `<BatteryInfo>` carries a `<username>` and the camera's `system`/`network`/`alarm`
 /// tokens, which have no business in a state retained on a broker.
-async fn publish_battery(out: &mut Sink<'_>, cfg: &BatteryInfo) {
-	put(
-		out,
-		Family::Battery,
-		"voltage",
-		Some(&cfg.voltage.to_string()),
-	)
-	.await;
-	put(
-		out,
-		Family::Battery,
-		"current",
-		Some(&cfg.current.to_string()),
-	)
-	.await;
-	put(
-		out,
-		Family::Battery,
-		"temperature",
-		Some(&cfg.temperature.to_string()),
-	)
-	.await;
-	put(
-		out,
-		Family::Battery,
-		"charge_status",
-		Some(cfg.charge_status.as_str()),
-	)
-	.await;
-	put(
-		out,
-		Family::Battery,
-		"low_power",
-		Some(&cfg.low_power.to_string()),
-	)
-	.await;
+// Only the tags the camera actually printed are published: an
+// absent measurement stays absent on the broker (cleared to
+// unknown) rather than being rendered as a fabricated zero.
+/// Publishes the five battery leaves from a `BatteryInfo` that is
+// already in hand. Used both by the settings engine (frame 253 read)
+// and by the 252 push handler (`camera_tasks::battery_push_listener`):
+// one publisher, one set of topics, one "no fabricated default" rule.
+pub(crate) async fn publish_battery(out: &mut Sink<'_>, cfg: &BatteryInfo) {
+	let voltage = cfg.voltage.map(|v| v.to_string());
+	put(out, Family::Battery, "voltage", voltage.as_deref()).await;
+	let current = cfg.current.map(|v| v.to_string());
+	put(out, Family::Battery, "current", current.as_deref()).await;
+	let temperature = cfg.temperature.map(|v| v.to_string());
+	put(out, Family::Battery, "temperature", temperature.as_deref()).await;
+	put(out, Family::Battery, "charge_status", cfg.charge_status.as_deref()).await;
+	let low_power = cfg.low_power.map(|v| v.to_string());
+	put(out, Family::Battery, "low_power", low_power.as_deref()).await;
 }
+
 
 /// The list of paired chimes, as JSON.
 ///

@@ -728,7 +728,7 @@ pub struct CameraConfig {
 	#[serde(default, alias = "idle", alias = "idle_disc")]
 	pub idle_disconnect: bool,
 	/// How often the session probe pokes the camera to prove the session is
-	/// still alive. **5 s by default; `0` removes the probe entirely.**
+	/// still alive. **30 s by default; `0` removes the probe entirely.**
 	///
 	/// The probe is not a nicety. It is the only thing in this bridge that
 	/// notices a session whose camera has left the network: the socket reader
@@ -741,11 +741,12 @@ pub struct CameraConfig {
 	/// `bc_camera()` hands out a dead camera, and `control/wakeup` answers
 	/// success without touching the device.
 	///
-	/// Detection is not one tick: the probe loop tolerates five consecutive
+	/// Detection is not one tick: the probe loop tolerates three consecutive
 	/// failures before it gives up (`KEEPALIVE_MAX_FAILURES` in
 	/// `src/camera.rs`, a private constant so named in prose rather than linked),
-	/// so a session is declared dead after roughly `probe_session_secs` x 5
-	/// seconds.
+	/// `src/camera.rs`, a private constant so named in prose rather than linked),
+	/// so a session is declared dead after roughly `probe_session_secs` x 3
+	/// seconds (~90 s at the 30 s default; SPEC.md section 4 gap 4).
 	///
 	/// `0` is refused together with `idle_disconnect = false`, because the two
 	/// together leave nothing at all to end a session. With
@@ -1736,11 +1737,15 @@ pub fn warn_wire_debug_enabled(config: &Config) {
 	}
 }
 
-/// The session probe's default cadence: 5 s, the value this bridge has always
-/// used. Kept as a function so `serde(default)` and [`CameraConfig::default`]
-/// cannot drift apart.
+/// The session probe's default cadence: 30 s, matching the reference
+/// clients (SPEC.md section 3.3: nodelink pings every 30 s; reolink_aio
+/// KEEP_ALLIVE_INTERVAL is 30 s). The previous 5 s cadence kept a battery
+/// camera's radio permanently awake (SPEC.md section 4 gap 4, nodelink
+/// issue #18). Operators who want the old behaviour back set
+/// `probe_session_secs = 5` explicitly. Kept as a function so
+/// `serde(default)` and [`CameraConfig::default`] cannot drift apart.
 const fn default_probe_session_secs() -> u64 {
-	5
+	30
 }
 
 /// Off by default: no deferred attempt, which is what this bridge has always
@@ -2776,7 +2781,7 @@ password = "placeholder"
 		// another from the parser.
 		assert_eq!(
 			CameraConfig::default().probe_session_secs,
-			5,
+			30,
 			"the struct default"
 		);
 		let cam: CameraConfig = toml::from_str(

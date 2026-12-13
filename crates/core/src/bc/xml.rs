@@ -2186,35 +2186,42 @@ pub struct BatteryList {
 }
 
 /// The individual battery info
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
+///
+/// Every measured tag is `Option`: firmware variants omit tags
+/// (`low_power`, `battery_version`, `temperature`, ...) and an
+/// absent measurement must decode to `None`, never to a
+/// fabricated `0` -- a default-zero voltage is indistinguishable
+/// from a real reading of zero downstream. `channelId` stays a
+/// defaulted scalar: it identifies the channel, not a measurement.
+#[derive(Clone, PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct BatteryInfo {
 	/// The channel the for the camera usually 0
 	#[serde(default, rename = "channelId")]
 	pub channel_id: u8,
 	/// Charge status known values, "chargeComplete", "charging", "none",
-	#[serde(default, rename = "chargeStatus")]
-	pub charge_status: String,
+	#[serde(default, rename = "chargeStatus", skip_serializing_if = "Option::is_none")]
+	pub charge_status: Option<String>,
 	/// Status of charging port known values: "solarPanel"
-	#[serde(default, rename = "adapterStatus")]
-	pub adapter_status: String,
+	#[serde(default, rename = "adapterStatus", skip_serializing_if = "Option::is_none")]
+	pub adapter_status: Option<String>,
 	/// Voltage
-	#[serde(default)]
-	pub voltage: i32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub voltage: Option<i32>,
 	/// Current
-	#[serde(default)]
-	pub current: i32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub current: Option<i32>,
 	/// Temperture
-	#[serde(default)]
-	pub temperature: i32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub temperature: Option<i32>,
 	/// % charge from 0-100
-	#[serde(default, rename = "batteryPercent")]
-	pub battery_percent: u32,
+	#[serde(default, rename = "batteryPercent", skip_serializing_if = "Option::is_none")]
+	pub battery_percent: Option<u32>,
 	/// Low power flag. Known values 0, 1 (0=false)
-	#[serde(default, rename = "lowPower")]
-	pub low_power: u32,
+	#[serde(default, rename = "lowPower", skip_serializing_if = "Option::is_none")]
+	pub low_power: Option<u32>,
 	/// Battery version info: Known values 2
-	#[serde(default, rename = "batteryVersion")]
-	pub battery_version: u32,
+	#[serde(default, rename = "batteryVersion", skip_serializing_if = "Option::is_none")]
+	pub battery_version: Option<u32>,
 }
 
 /// The ability battery info
@@ -4677,7 +4684,9 @@ fn test_version_info_minimal_deser() {
 fn test_battery_info_missing_fields() {
 	// Assert BatteryInfo tolerates a subset of the documented
 	// fields — firmware variants sometimes omit low_power,
-	// battery_version, temperature, etc.
+	// battery_version, temperature, etc. Absent measurements
+	// decode to `None`, never to a zero that downstream
+	// publishers would put on the wire as a real reading.
 	let sample = indoc!(
 		r#"<?xml version="1.0" encoding="UTF-8" ?>
         <body>
@@ -4691,15 +4700,50 @@ fn test_battery_info_missing_fields() {
 	let b: BcXml = quick_xml::de::from_str(sample).unwrap();
 	let bi = b.battery_info.as_ref().unwrap();
 
+	// The two tags the sample carries decode normally.
 	assert_eq!(bi.channel_id, 0);
-	assert_eq!(bi.battery_percent, 87);
-	assert_eq!(bi.charge_status, "none");
-	assert_eq!(bi.adapter_status, "");
-	assert_eq!(bi.voltage, 0);
-	assert_eq!(bi.current, 0);
-	assert_eq!(bi.temperature, 0);
-	assert_eq!(bi.low_power, 0);
-	assert_eq!(bi.battery_version, 0);
+	assert_eq!(bi.battery_percent, Some(87));
+	assert_eq!(bi.charge_status.as_deref(), Some("none"));
+	// Everything else is absent: `None`, never a fabricated `0`/"".
+	assert_eq!(bi.adapter_status, None);
+	assert_eq!(bi.voltage, None);
+	assert_eq!(bi.current, None);
+	assert_eq!(bi.temperature, None);
+	assert_eq!(bi.low_power, None);
+	assert_eq!(bi.battery_version, None);
+}
+
+#[test]
+fn test_battery_info_absent_fields_deserialise_to_none() {
+	// A frame carrying only the channel must yield a BatteryInfo
+	// whose every measured field is `None` -- the "never publish a
+	// default" contract, checked at the parser itself.
+	let sample = indoc!(
+		r#"<?xml version="1.0" encoding="UTF-8" ?>
+        <body>
+        <BatteryInfo>
+        <channelId>0</channelId>
+        </BatteryInfo>
+        </body>"#
+	);
+	let b: BcXml = quick_xml::de::from_str(sample).unwrap();
+	let bi = b.battery_info.unwrap();
+
+	assert_eq!(
+		bi,
+		BatteryInfo {
+			channel_id: 0,
+			..Default::default()
+		}
+	);
+	// And a `None` field must not re-serialise as an empty tag: the
+	// `skip_serializing_if` keeps absent tags absent on the way out
+	// (e.g. the XML echoed on `status/battery` for QueryBattery).
+	let out = quick_xml::se::to_string(&bi).unwrap();
+	assert!(out.contains("<channelId>0</channelId>"), "{out}");
+	assert!(!out.contains("voltage"), "{out}");
+	assert!(!out.contains("batteryPercent"), "{out}");
+	assert!(!out.contains("lowPower"), "{out}");
 }
 
 #[test]

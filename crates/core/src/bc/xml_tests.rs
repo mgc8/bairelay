@@ -123,11 +123,11 @@ fn xml_battery_info_roundtrip_preserves_all_fields() {
 	let parsed = assert_xml_roundtrip_via_bcxml(xml);
 	let bi = parsed.battery_info.as_ref().expect("battery_info present");
 	assert_eq!(bi.channel_id, 0);
-	assert_eq!(bi.charge_status, "charging");
-	assert_eq!(bi.adapter_status, "solarPanel");
-	assert_eq!(bi.voltage, 4150);
-	assert_eq!(bi.current, -250);
-	assert_eq!(bi.battery_percent, 87);
+	assert_eq!(bi.charge_status.as_deref(), Some("charging"));
+	assert_eq!(bi.adapter_status.as_deref(), Some("solarPanel"));
+	assert_eq!(bi.voltage, Some(4150));
+	assert_eq!(bi.current, Some(-250));
+	assert_eq!(bi.battery_percent, Some(87));
 }
 
 #[test]
@@ -144,10 +144,12 @@ fn xml_battery_info_tolerates_missing_optional_fields() {
 	);
 	let parsed = BcXml::try_parse(xml.as_bytes()).expect("parse sparse battery_info");
 	let bi = parsed.battery_info.as_ref().unwrap();
-	assert_eq!(bi.battery_percent, 50);
+	// Sparse reply: only the percent is present, everything
+	// else decodes to `None` -- not an empty string, not a zero.
+	assert_eq!(bi.battery_percent, Some(50));
 	assert_eq!(bi.channel_id, 0);
-	assert_eq!(bi.charge_status, "");
-	assert_eq!(bi.adapter_status, "");
+	assert_eq!(bi.charge_status, None);
+	assert_eq!(bi.adapter_status, None);
 }
 
 #[test]
@@ -931,7 +933,7 @@ fn xml_battery_list_roundtrip_preserves_all_fields() {
 	let parsed = assert_xml_roundtrip_via_bcxml(xml);
 	let bl = parsed.battery_list.as_ref().unwrap();
 	assert_eq!(bl.battery_info.len(), 1);
-	assert_eq!(bl.battery_info[0].battery_percent, 90);
+	assert_eq!(bl.battery_info[0].battery_percent, Some(90));
 }
 
 #[test]

@@ -59,6 +59,7 @@ mod version;
 pub use alarm::{
 	classify_alarm, classify_alarm_events, AiObject, AiObjects, AlarmUpdate, VisitorEdge,
 };
+pub use battery::{BatteryPush, BatteryPushHandler};
 pub use camera_driver::CameraDriver;
 /// The two pieces of the local discovery broadcast that a caller needs when it has no
 /// UID to look up: where a broadcast goes, and a socket able to send one. Published so

@@ -858,7 +858,7 @@ mod tests {
 		let fake = FakeCameraBuilder::new()
 			.with_battery_info(|| {
 				Ok(BatteryInfo {
-					battery_percent: 42,
+					battery_percent: Some(42),
 					..Default::default()
 				})
 			})
@@ -869,7 +869,7 @@ mod tests {
 		let driver: Arc<dyn CameraDriver> = fake.clone();
 
 		let info = driver.battery_info().await.unwrap();
-		assert_eq!(info.battery_percent, 42);
+		assert_eq!(info.battery_percent, Some(42));
 
 		let snap = driver.get_snapshot().await.unwrap();
 		assert_eq!(snap, b"jpeg-bytes");

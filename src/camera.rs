@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
+#[allow(unused_imports)] // tests below use AtomicBool/Ordering
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -341,10 +342,13 @@ pub struct CameraHandle {
 	status_cache: Arc<StatusCache>,
 	/// Set once the camera has refused `battery_info` enough times in a
 	/// row for `battery_poller` to conclude it has no battery hardware,
-	/// as a mains-powered model does. Sticky for the process lifetime:
-	/// `spawn_session_tasks` consults it so a reconnect doesn't restart
-	/// the poller and re-run the same futile probes on every wake.
-	battery_unsupported: Arc<AtomicBool>,
+	/// as a mains-powered model does. Not permanent: the latch re-arms
+	/// itself after [`camera_tasks::BATTERY_UNSUPPORTED_REARM`], so a
+	/// camera that was mid-flap when the streak tripped is probed again
+	/// later without a bridge restart. `spawn_session_tasks` consults
+	/// it so a reconnect doesn't restart the poller and re-run the same
+	/// futile probes on every wake.
+	battery_unsupported: Arc<camera_tasks::BatteryLatch>,
 	/// Last reachability verdict published for this camera, shared for its whole
 	/// lifetime. Reachability does not follow the session: it goes to `reachable`
 	/// when an attempt to reach the camera succeeds and to `unreachable` when an
@@ -460,7 +464,7 @@ impl CameraHandle {
 			preview_state_tx,
 			preview_state_rx,
 			status_cache: Arc::new(StatusCache::default()),
-			battery_unsupported: Arc::new(AtomicBool::new(false)),
+			battery_unsupported: Arc::new(camera_tasks::BatteryLatch::default()),
 			presence_publiee: Arc::new(bairelay_mqtt::PublishedPresence::default()),
 			led_write_lock: tokio::sync::Mutex::new(()),
 			push_seq: AtomicU64::new(0),
@@ -780,11 +784,11 @@ impl CameraHandle {
 		&self.push_seq
 	}
 
-	/// `true` once `battery_poller` has concluded this camera has no
-	/// battery hardware and given up. Sticky for the process lifetime;
-	/// gates the poller respawn in `Self::spawn_session_tasks`.
+	/// `true` while the "no battery" verdict is active. The verdict
+	/// re-arms itself once `camera_tasks::BATTERY_UNSUPPORTED_REARM`
+	/// has elapsed; gates the poller respawn in `Self::spawn_session_tasks`.
 	pub fn battery_unsupported(&self) -> bool {
-		self.battery_unsupported.load(Ordering::Acquire)
+		self.battery_unsupported.is_latched()
 	}
 
 	/// Re-emit every cached MQTT status value via retained publishes.
@@ -1253,7 +1257,8 @@ impl CameraHandle {
 	/// `get_linktype()` matching neolink's choice) and tolerates up to
 	/// [`Self::KEEPALIVE_MAX_FAILURES`] consecutive failures before
 	/// disconnecting, so a session is declared dead after roughly
-	/// `probe_session_secs` x 5 seconds.
+	/// `probe_session_secs` x [`Self::KEEPALIVE_MAX_FAILURES`] seconds
+	/// (default 30 s x 3 = ~90 s; SPEC.md section 4 gap 4).
 	///
 	/// With `probe_session_secs = 0` there is no tick at all: the loop still
 	/// waits for the cancel, session-cancel and watchdog arms, so teardown
@@ -1337,9 +1342,11 @@ impl CameraHandle {
 		}
 	}
 
-	/// Interval between keepalive probes. 5 s matches neolink and is
-	/// well below the camera's own idle threshold for sleep-mode
-	/// battery devices.
+	/// Stale doc comment kept for history: the live probe cadence is
+	/// [`Self::KEEPALIVE_INTERVAL`] (30 s, SPEC.md section 4 gap 4) and the
+	/// failure threshold is [`Self::KEEPALIVE_MAX_FAILURES`]. The old 5 s
+	/// cadence matched neolink but kept a battery camera radio awake
+	/// (nodelink issue #18).
 	/// Backstop for a single connect attempt (discovery + socket setup).
 	/// The inner discovery retry loop owns the real timing — 5 rounds,
 	/// each bounded by `REGISTRATION_ROUND_TIMEOUT`, with exponential
@@ -1349,9 +1356,17 @@ impl CameraHandle {
 	/// responsive via the cancel arm regardless. A still-failing attempt
 	/// then falls to the outer `ReconnectBackoff`.
 	const CONNECT_TIMEOUT: Duration = Duration::from_secs(100);
-	/// Interval between session probes. 5 s matches neolink and is the default
-	/// the operator gets; `probe_session_secs` in `[[cameras]]` retimes it and
-	/// `0` switches the probe off.
+	/// Interval between session probes. 30 s matches the reference clients
+	/// (SPEC.md section 3.3: nodelink TCP ping every 30 s, reolink_aio
+	/// KEEP_ALLIVE_INTERVAL 30 s) and is the default the operator gets;
+	/// `probe_session_secs` in `[[cameras]]` retimes it and `0` switches the
+	/// probe off.
+	///
+	/// SPEC.md section 4 gap 4: the previous 5 s cadence was 6x more
+	/// aggressive than any reference client, and a keepalive that frequent on
+	/// a battery camera can prevent it from sleeping at all (nodelink issue
+	/// #18, the "perpetual sleeping/awake cycle" trap). Operators who want
+	/// the old cadence back set `probe_session_secs = 5` explicitly.
 	///
 	/// **This probe is the only detector of a live session.** The socket reader
 	/// stops on EOF without reporting anything to anyone
@@ -1365,7 +1380,7 @@ impl CameraHandle {
 	/// Turning the probe off is therefore a decision about *what closes the
 	/// session*, not about traffic: `validate_config` refuses it when
 	/// `idle_disconnect = false` leaves nothing else to close it.
-	pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+	pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 	/// Per-probe timeout: strictly below [`Self::KEEPALIVE_INTERVAL`]
 	/// so a slow probe doesn't consume the entire tick budget, AND
 	/// races against cancel signals (see `keepalive_loop`) so shutdown
@@ -1385,7 +1400,15 @@ impl CameraHandle {
 	const STREAM_SOURCE_STOP_TIMEOUT: Duration = Duration::from_secs(7);
 	/// Maximum consecutive probe failures before the loop gives up and
 	/// lets the outer reconnect loop take over.
-	pub(crate) const KEEPALIVE_MAX_FAILURES: u32 = 5;
+	///
+	/// 3, not 5: SPEC.md section 3.3 records that the reference clients tear
+	/// down after 2 consecutive failures (nodelink `KEEPALIVE_MAX_PING_FAILURES
+	/// = 2`); 3 keeps one miss of margin for the sub-200 ms `get_linktype`
+	/// latency typical on a Wi-Fi link while roughly halving the detection
+	/// time versus the old 5-failure threshold. Combined with the 30 s
+	/// cadence, a dead session is declared after ~90 s (was ~25 s at the old
+	/// 5 s x 5 cadence).
+	pub(crate) const KEEPALIVE_MAX_FAILURES: u32 = 3;
 
 	/// Drive the "just-connected" lifecycle: publish status, capability
 	/// probe, session-task spawn, keepalive loop, graceful teardown.
@@ -1580,9 +1603,11 @@ impl CameraHandle {
 				));
 			}
 			// `battery_unsupported` latches when the poller concludes the
-			// camera has no battery. Skipping the respawn is what makes
-			// that verdict permanent rather than per-session — see
-			// `camera_tasks::battery_poller`.
+			// camera has no battery; the latch expires after
+			// `BATTERY_UNSUPPORTED_REARM` so the verdict is a pause, not a
+			// process-lifetime disable. Skipping the respawn while it is
+			// latched keeps a mains camera from being re-probed on every
+			// wake — see `camera_tasks::battery_poller`.
 			if self.config.mqtt.enable_battery && !self.battery_unsupported() {
 				tasks.spawn(camera_tasks::battery_poller(
 					self.config.name.clone(),
@@ -1594,6 +1619,31 @@ impl CameraHandle {
 					self.status_cache(),
 					Arc::clone(&self.battery_unsupported),
 				));
+			}
+			// Camera-initiated battery push (252): when a concrete Baichuan
+			// session is open, install the handler so login / low-battery
+			// frames reach MQTT without waiting for the next poll. The
+			// handler rate-limits its own publications (see
+			// `camera_tasks::battery_push_listener`). Installed on the
+			// concrete handle only: the fake driver has no such channel.
+			if self.config.mqtt.enable_battery {
+				if let Some(concrete) = self.bc_camera_concrete() {
+					if let Err(e) = camera_tasks::battery_push_listener(
+						concrete,
+						self.config.name.clone(),
+						mqtt.clone(),
+						self.topic_prefix.clone(),
+						self.status_cache(),
+					)
+					.await
+					{
+						tracing::warn!(
+							camera = %self.config.name,
+							error = %e,
+							"Failed to install the battery push (252) handler"
+						);
+					}
+				}
 			}
 			if self.config.mqtt.enable_floodlight {
 				tasks.spawn(camera_tasks::floodlight_poller(
@@ -1660,6 +1710,59 @@ impl CameraHandle {
 		tasks
 	}
 
+	/// Sleep probe for one ending session (derived state, never a poll).
+	///
+	/// Fires up to [`camera_tasks::BATTERY_SLEEP_PROBE_HYSTERESIS`] one-shot
+	/// `battery_info()` requests (frame 253), each capped at
+	/// [`camera_tasks::BATTERY_SLEEP_PROBE_TIMEOUT`] (700 ms, nodelink's
+	/// value), and logs the hysteresis verdict: `Sleep` is declared only
+	/// after N consecutive timeouts, `Awake` as soon as one probe answers.
+	/// Pure derived state — this runs only at the natural moment a session
+	/// ends, never from a free-running ticker: a periodic probe is exactly
+	/// the nodelink issue #18 "perpetual sleeping/awake cycle" trap (it
+	/// keeps the radio awake and burns the battery it observes).
+	///
+	/// Known gaps, documented rather than papered over:
+	/// - the verdict is log-only. No MQTT topic exists for a camera's sleep
+	///   state (the closest is the preview overlay's `Sleeping`, owned by
+	///   the connect loop); per the mission brief no new topic was created
+	///   — see the delivery report.
+	/// - the probe runs against the session that is ending, i.e. a camera
+	///   that was answering this session moments ago. The hysteresis
+	///   verdict reaches `Sleep` only when the radio went down
+	///   mid-teardown, which is the signal an operator wants in the log.
+	///
+	/// Runs before the courtesy logout in [`Self::teardown_session_tasks`]:
+	/// once `logout()` runs the camera may tear the session down, and a
+	/// probe after that would only prove the logout worked.
+	async fn sleep_probe_session_tasks(&self, driver: &dyn CameraDriver) {
+		let mut consecutive_timeouts = 0u32;
+		for _ in 0..camera_tasks::BATTERY_SLEEP_PROBE_HYSTERESIS {
+			let timed_out = camera_tasks::sleep_probe_once(driver).await;
+			let (next, verdict) = camera_tasks::advance_sleep_probe_counter(
+				consecutive_timeouts,
+				timed_out,
+				camera_tasks::BATTERY_SLEEP_PROBE_HYSTERESIS,
+			);
+			consecutive_timeouts = next;
+			if verdict != camera_tasks::SleepProbeVerdict::Uncertain {
+				break;
+			}
+		}
+		let verdict = if consecutive_timeouts >= camera_tasks::BATTERY_SLEEP_PROBE_HYSTERESIS
+		{
+			camera_tasks::SleepProbeVerdict::Sleep
+		} else {
+			camera_tasks::SleepProbeVerdict::Awake
+		};
+		tracing::info!(
+			camera = %self.config.name,
+			verdict = ?verdict,
+			consecutive_timeouts,
+			"Sleep probe at session end"
+		);
+	}
+
 	/// Point this camera's webhook at the listener for the session on
 	/// `driver`; see [`camera_tasks::arm_webhook`]. The URL is derived for
 	/// the recorded camera IP, else the configured literal one; arming
@@ -1697,6 +1800,25 @@ impl CameraHandle {
 	/// disconnected MQTT status. Symmetric with
 	/// [`Self::spawn_session_tasks`]; the caller is expected to have
 	/// already cancelled `session_cancel` before invoking this.
+	///
+	/// Every session-ending path in `run_connected_session` (grace-period
+	/// cancel, keepalive failure, watchdog disconnect, Ctrl+C) funnels
+	/// through here, and the courtesy `logout()` below runs on every one of
+	/// them — nothing leaves the camera in a ghost session.
+	///
+	/// Ordering invariant (APK §6.6, "logout avant close", [so@0x230d4c]):
+	/// the logout below runs BEFORE the concrete handle is dropped (which
+	/// closes the TCP socket) and before `bc_camera_concrete` is nulled.
+	/// The only path that closes without a logout is a failed login in
+	/// `try_connect` — the camera never accepted the session, so there is
+	/// nothing to log out of; `BcCamera`'s drop closes that socket. Known limit
+	/// (SPEC.md section 6): this bridge cannot see *other* clients; when a
+	/// concurrent client (the official app, another bridge) holds the
+	/// camera, reolink-gateway answers "another client is already talking
+	/// through this camera ... Retry in ~5s". We deliberately invent no
+	/// arbitration: an eviction attempt over a session this bridge never
+	/// opened could kick the other client mid-stream. Conflict resolution
+	/// stays with the camera and the operator.
 	async fn teardown_session_tasks(
 		self: &Arc<Self>,
 		mut tasks: tokio::task::JoinSet<()>,
@@ -1723,6 +1845,14 @@ impl CameraHandle {
 		// BcCamera handle — they reference the camera we are about to
 		// drop.
 		self.stop_all_stream_sources().await;
+
+		// Sleep probe (ACTION 1): one-shot 253 hysteresis check at the
+		// natural moment the session ends. Deliberately BEFORE the
+		// courtesy logout below: `logout()` may tear the session down,
+		// and a probe after that proves only the logout worked.
+		if let Some(ref cam) = concrete {
+			self.sleep_probe_session_tasks(&**cam).await;
+		}
 
 		// Per-session courtesy logout, capped with `LOGOUT_TIMEOUT` so a
 		// wedged camera can't stall teardown. Uses the local `concrete`
@@ -2584,10 +2714,10 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn keepalive_counter_resets_after_single_ok_tick() {
-		// Four failures then one success must zero the counter — the
-		// "intermittent blip" recovery path.
+		// Just under the threshold, then one success must zero the counter
+		// — the "intermittent blip" recovery path.
 		let mut failures: u32 = 0;
-		for _ in 0..4 {
+		for _ in 0..(CameraHandle::KEEPALIVE_MAX_FAILURES - 1) {
 			let (next, should_break) = advance_keepalive_counter(
 				failures,
 				KeepaliveTickOutcome::Failed,
@@ -2596,7 +2726,7 @@ mod tests {
 			assert!(!should_break);
 			failures = next;
 		}
-		assert_eq!(failures, 4);
+		assert_eq!(failures, CameraHandle::KEEPALIVE_MAX_FAILURES - 1);
 		let (next, should_break) = advance_keepalive_counter(
 			failures,
 			KeepaliveTickOutcome::Ok,
@@ -3380,6 +3510,11 @@ mod tests {
 		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 		let mut config = minimal_camera_config("cam-sess");
+		// Pin the probe cadence to 1 s: this session test drives
+		// MAX_FAILURES probe failures inside a bounded timeout, and the
+		// production default (30 s, SPEC.md section 4 gap 4) would make
+		// it wait minutes of virtual time. Test-only override.
+		config.probe_session_secs = 1;
 		config.mqtt.enable_motion = true;
 		config.mqtt.enable_battery = true;
 		config.mqtt.enable_floodlight = true;
@@ -3406,7 +3541,7 @@ mod tests {
 			.with_floodlight_stream(fl_rx)
 			.with_battery_info(|| {
 				Ok(bairelay_neolink_core::bc::xml::BatteryInfo {
-					battery_percent: 42,
+					battery_percent: Some(42),
 					..Default::default()
 				})
 			})
@@ -3530,6 +3665,11 @@ mod tests {
 		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 		let mut config = minimal_camera_config("cam-nobat");
+		// Pin the probe cadence to 1 s: this session test drives
+		// MAX_FAILURES probe failures inside a bounded timeout, and the
+		// production default (30 s, SPEC.md section 4 gap 4) would make
+		// it wait minutes of virtual time. Test-only override.
+		config.probe_session_secs = 1;
 		config.mqtt.enable_battery = true;
 		config.mqtt.battery_update = 10;
 
@@ -3557,7 +3697,7 @@ mod tests {
 		));
 
 		// An earlier session's poller already gave up on this camera.
-		handle.battery_unsupported.store(true, Ordering::Release);
+		handle.battery_unsupported.latch();
 		assert!(handle.battery_unsupported());
 
 		tokio::time::timeout(
@@ -3584,7 +3724,12 @@ mod tests {
 		use crate::config::test_helpers::minimal_camera_config;
 		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
-		let config = minimal_camera_config("cam-no-caps");
+		let mut config = minimal_camera_config("cam-no-caps");
+		// Pin the probe cadence to 1 s: this session test drives
+		// MAX_FAILURES probe failures inside a bounded timeout, and the
+		// production default (30 s, SPEC.md section 4 gap 4) would make
+		// it wait minutes of virtual time. Test-only override.
+		config.probe_session_secs = 1;
 		// No MQTT so publish paths short-circuit.
 
 		let fake = FakeCameraBuilder::new()
@@ -3648,8 +3793,13 @@ mod tests {
 					))
 				})
 				.build();
-			let handle = Arc::new(CameraHandle::new(
-				minimal_camera_config("front_door"),
+				// Pin the probe cadence to 1 s (test-only; the production
+				// default is 30 s, SPEC.md section 4 gap 4) so this
+				// bounded-timeout session reaches MAX_FAILURES in virtual time.
+				let mut cfg_front_door_sess = minimal_camera_config("front_door");
+				cfg_front_door_sess.probe_session_secs = 1;
+				let handle = Arc::new(CameraHandle::new(
+				cfg_front_door_sess,
 				CancellationToken::new(),
 				None,
 			));
@@ -3713,8 +3863,13 @@ mod tests {
 				))
 			})
 			.build();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("front_door"),
+			// Pin the probe cadence to 1 s (test-only; the production
+			// default is 30 s, SPEC.md section 4 gap 4) so this
+			// bounded-timeout session reaches MAX_FAILURES in virtual time.
+			let mut cfg_front_door_sess = minimal_camera_config("front_door");
+			cfg_front_door_sess.probe_session_secs = 1;
+			let handle = Arc::new(CameraHandle::new(
+			cfg_front_door_sess,
 			CancellationToken::new(),
 			None,
 		));
@@ -3782,8 +3937,13 @@ mod tests {
 					))
 				})
 				.build();
-			let handle = Arc::new(CameraHandle::new(
-				minimal_camera_config("cam1"),
+				// Pin the probe cadence to 1 s (test-only; the production
+				// default is 30 s, SPEC.md section 4 gap 4) so this
+				// bounded-timeout session reaches MAX_FAILURES in virtual time.
+				let mut cfg_cam1_sess = minimal_camera_config("cam1");
+				cfg_cam1_sess.probe_session_secs = 1;
+				let handle = Arc::new(CameraHandle::new(
+				cfg_cam1_sess,
 				CancellationToken::new(),
 				None,
 			));
@@ -3811,6 +3971,11 @@ mod tests {
 		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 		let mut config = minimal_camera_config("cam-idle");
+		// Pin the probe cadence to 1 s: this session test drives
+		// MAX_FAILURES probe failures inside a bounded timeout, and the
+		// production default (30 s, SPEC.md section 4 gap 4) would make
+		// it wait minutes of virtual time. Test-only override.
+		config.probe_session_secs = 1;
 		config.idle_disconnect = true;
 		config.idle_disconnect_timeout_secs = Some(1.0);
 
@@ -3845,8 +4010,13 @@ mod tests {
 		use bairelay_neolink_core::bc::xml::Support;
 		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam1"),
+			// Pin the probe cadence to 1 s (test-only; the production
+			// default is 30 s, SPEC.md section 4 gap 4) so this
+			// bounded-timeout session reaches MAX_FAILURES in virtual time.
+			let mut cfg_cam1_sess = minimal_camera_config("cam1");
+			cfg_cam1_sess.probe_session_secs = 1;
+			let handle = Arc::new(CameraHandle::new(
+			cfg_cam1_sess,
 			CancellationToken::new(),
 			None,
 		));
@@ -3906,6 +4076,11 @@ mod tests {
 	/// [`webhook_handle`] with the camera's configured `address`.
 	fn webhook_handle_at(opt_in: bool, bind: &str, address: &str) -> Arc<CameraHandle> {
 		let mut config = crate::config::test_helpers::minimal_camera_config("cam1");
+		// Pin the probe cadence to 1 s: this session test drives
+		// MAX_FAILURES probe failures inside a bounded timeout, and the
+		// production default (30 s, SPEC.md section 4 gap 4) would make
+		// it wait minutes of virtual time. Test-only override.
+		config.probe_session_secs = 1;
 		config.webhook = opt_in;
 		config.address = Some(address.into());
 		let block = crate::config::WebhookConfig {
@@ -4237,7 +4412,7 @@ mod prune_grace_tests {
 		assert_eq!(
 			probe_timeout(Duration::from_secs(5)),
 			CameraHandle::KEEPALIVE_PROBE_TIMEOUT,
-			"the default cadence keeps today's 3 s timeout"
+			"the default 30 s cadence keeps the 3 s timeout"
 		);
 		assert_eq!(
 			probe_timeout(Duration::from_secs(1)),

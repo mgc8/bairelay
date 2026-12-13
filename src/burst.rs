@@ -736,11 +736,15 @@ async fn burst(
 	} else {
 		let issu = bc.battery_info().await;
 		if let Ok(infos) = &issu {
-			let niveau = infos.battery_percent.min(100) as u8;
-			if let Err(e) = publ.publish_battery_level(niveau).await {
-				tracing::debug!(camera = %handle.name(), error = %e, "publishing the battery level failed");
+			// No fabricated default: publish the level only when the
+			// camera printed the tag.
+			if let Some(pct) = infos.battery_percent {
+				let niveau = pct.min(100) as u8;
+				if let Err(e) = publ.publish_battery_level(niveau).await {
+					tracing::debug!(camera = %handle.name(), error = %e, "publishing the battery level failed");
+				}
+				handle.status_cache().set_battery_level(niveau);
 			}
-			handle.status_cache().set_battery_level(niveau);
 		}
 		guard.note_battery(issu.is_ok());
 		let (family, verdict) =
@@ -916,8 +920,8 @@ mod tests {
 	fn battery(answer: u32) -> BcXml {
 		BcXml {
 			battery_info: Some(bairelay_neolink_core::bc::xml::BatteryInfo {
-				battery_percent: answer,
-				charge_status: "none".to_string(),
+				battery_percent: Some(answer),
+				charge_status: Some("none".to_string()),
 				..Default::default()
 			}),
 			..Default::default()
