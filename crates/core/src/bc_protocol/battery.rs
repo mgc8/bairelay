@@ -26,9 +26,6 @@ pub struct BatteryPush {
 	pub info: BatteryInfo,
 }
 
-/// Callback invoked on every `<BatteryInfoList>` push (msg 252).
-pub type BatteryPushHandler = Arc<dyn Fn(BatteryPush) + Send + Sync>;
-
 #[cfg(test)]
 use crate::bc::xml::BcXml;
 #[cfg(test)]
@@ -42,8 +39,10 @@ impl BcCamera {
 	/// and, on some firmwares, once per second while a stream is open.
 	/// The callback receives every decoded frame; any rate limiting
 	/// (e.g. "publish at most once a minute") belongs to the caller, not
-	/// here. Installing twice replaces the previous handler: the
-	/// connection's handler table is keyed by message id.
+	/// here. The handler table holds one handler per message id and
+	/// **rejects** a second installation on the same connection with
+	/// `SimultaneousSubscriptionId` — wait for `unhandle_msg` first if a
+	/// replacement is truly needed (none of this crate does).
 	pub async fn on_battery_info_list<F>(&self, handler: F) -> Result<()>
 	where
 		F: Fn(BatteryPush) + Send + Sync + 'static,
@@ -62,10 +61,10 @@ impl BcCamera {
 										battery_list: Some(battery_list),
 										..
 									})),
-									..
-								}),
-							..
-						} = bc
+								..
+							}),
+						..
+					} = bc
 					{
 						// One frame can carry several entries; each camera on
 						// the channel is its own BatteryInfo. Hand every one to
@@ -119,11 +118,10 @@ impl BcCamera {
 				let bat_ser = String::from_utf8({
 					let mut ser_buf = bytes::BytesMut::new();
 					let parsed =
-						quick_xml::se::to_writer(&mut ser_buf, &push.info)
-							.map(|_| ser_buf);
+						quick_xml::se::to_writer(&mut ser_buf, &push.info).map(|_| ser_buf);
 					parsed.expect("Could not serialise data").to_vec()
 				})
-					.expect("Should be UTF8");
+				.expect("Should be UTF8");
 				println!("{}", bat_ser);
 			}
 		})
@@ -169,9 +167,9 @@ impl BcCamera {
 							battery_info: Some(battery_info),
 							..
 						})),
-						..
-					}),
 					..
+				}),
+			..
 		} = msg
 		{
 			Ok(battery_info)
@@ -299,10 +297,10 @@ mod tests {
 			Arc::new(std::sync::Mutex::new(Vec::new()));
 		let seen_c = Arc::clone(&seen);
 		cam.on_battery_info_list(move |push| {
-				seen_c.lock().unwrap().push(push);
-			})
-			.await
-			.expect("register");
+			seen_c.lock().unwrap().push(push);
+		})
+		.await
+		.expect("register");
 		tokio::task::yield_now().await;
 		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 		push_battery_frame(&injector).await;
@@ -314,7 +312,7 @@ mod tests {
 		assert_eq!(captured[0].info.voltage, None);
 	}
 
-#[tokio::test]
+	#[tokio::test]
 	async fn monitor_battery_none_format_silent_path() {
 		exercise_monitor_battery(PrintFormat::None).await;
 	}

@@ -807,6 +807,9 @@ impl CameraHandle {
 		if let Some(level) = self.status_cache.battery_level() {
 			publisher.publish_battery_level(level).await?;
 		}
+		if let Some(verdict) = self.status_cache.sleep_verdict() {
+			publisher.publish_sleep_verdict(&verdict).await?;
+		}
 		if let Some(motion) = self.status_cache.motion() {
 			publisher.publish_motion(motion).await?;
 		}
@@ -1218,10 +1221,38 @@ impl CameraHandle {
 			None => crate::bc_opts::build_bc_opts_resolved(&self.config).await?,
 		};
 		let max_enc = crate::bc_opts::max_encryption(&self.config);
-		let camera = BcCamera::new(&opts).await?;
+		let camera = Arc::new(BcCamera::new(&opts).await?);
+		// Install the camera-initiated battery push (252) handler BEFORE the
+		// login exchange: some firmwares put their `BatteryInfoList` inside
+		// the login reply itself, and the handler table is populated on the
+		// connection before `login()` can see those frames.  Installing it
+		// later (spawn_session_tasks) loses that first push — the single one
+		// that carries the fresh telemetry. The handler table keeps one
+		// handler per message id; installing twice on the same connection
+		// returns `SimultaneousSubscriptionId`, so this is the only install
+		// site and spawn_session_tasks no longer installs it.
+		if let Some(ref mqtt) = self.mqtt_client {
+			if self.config.mqtt.enable_battery {
+				if let Err(e) = camera_tasks::battery_push_listener(
+					Arc::clone(&camera),
+					self.config.name.clone(),
+					mqtt.clone(),
+					self.topic_prefix.clone(),
+					self.status_cache(),
+				)
+				.await
+				{
+					tracing::warn!(
+						camera = %self.config.name,
+						error = %e,
+						"Failed to install the battery push (252) handler before login"
+					);
+				}
+			}
+		}
 		let device_info = camera.login_with_maxenc(max_enc).await?;
 
-		Ok((Arc::new(camera), device_info.device_type))
+		Ok((camera, device_info.device_type))
 	}
 
 	/// Publish this camera's presence verdict, retained, once per transition only.
@@ -1258,7 +1289,7 @@ impl CameraHandle {
 	/// [`Self::KEEPALIVE_MAX_FAILURES`] consecutive failures before
 	/// disconnecting, so a session is declared dead after roughly
 	/// `probe_session_secs` x [`Self::KEEPALIVE_MAX_FAILURES`] seconds
-	/// (default 30 s x 3 = ~90 s; SPEC.md section 4 gap 4).
+	/// (default 30 s x 3 = ~90 s; SPEC.md §7 gap 4).
 	///
 	/// With `probe_session_secs = 0` there is no tick at all: the loop still
 	/// waits for the cancel, session-cancel and watchdog arms, so teardown
@@ -1343,7 +1374,7 @@ impl CameraHandle {
 	}
 
 	/// Stale doc comment kept for history: the live probe cadence is
-	/// [`Self::KEEPALIVE_INTERVAL`] (30 s, SPEC.md section 4 gap 4) and the
+	/// [`Self::KEEPALIVE_INTERVAL`] (30 s, SPEC.md §7 gap 4) and the
 	/// failure threshold is [`Self::KEEPALIVE_MAX_FAILURES`]. The old 5 s
 	/// cadence matched neolink but kept a battery camera radio awake
 	/// (nodelink issue #18).
@@ -1357,12 +1388,12 @@ impl CameraHandle {
 	/// then falls to the outer `ReconnectBackoff`.
 	const CONNECT_TIMEOUT: Duration = Duration::from_secs(100);
 	/// Interval between session probes. 30 s matches the reference clients
-	/// (SPEC.md section 3.3: nodelink TCP ping every 30 s, reolink_aio
+	/// (SPEC.md §3.3: nodelink TCP ping every 30 s, reolink_aio
 	/// KEEP_ALLIVE_INTERVAL 30 s) and is the default the operator gets;
 	/// `probe_session_secs` in `[[cameras]]` retimes it and `0` switches the
 	/// probe off.
 	///
-	/// SPEC.md section 4 gap 4: the previous 5 s cadence was 6x more
+	/// SPEC.md §7 gap 4: the previous 5 s cadence was 6x more
 	/// aggressive than any reference client, and a keepalive that frequent on
 	/// a battery camera can prevent it from sleeping at all (nodelink issue
 	/// #18, the "perpetual sleeping/awake cycle" trap). Operators who want
@@ -1401,7 +1432,7 @@ impl CameraHandle {
 	/// Maximum consecutive probe failures before the loop gives up and
 	/// lets the outer reconnect loop take over.
 	///
-	/// 3, not 5: SPEC.md section 3.3 records that the reference clients tear
+	/// 3, not 5: SPEC.md §3.3 records that the reference clients tear
 	/// down after 2 consecutive failures (nodelink `KEEPALIVE_MAX_PING_FAILURES
 	/// = 2`); 3 keeps one miss of margin for the sub-200 ms `get_linktype`
 	/// latency typical on a Wi-Fi link while roughly halving the detection
@@ -1620,31 +1651,10 @@ impl CameraHandle {
 					Arc::clone(&self.battery_unsupported),
 				));
 			}
-			// Camera-initiated battery push (252): when a concrete Baichuan
-			// session is open, install the handler so login / low-battery
-			// frames reach MQTT without waiting for the next poll. The
-			// handler rate-limits its own publications (see
-			// `camera_tasks::battery_push_listener`). Installed on the
-			// concrete handle only: the fake driver has no such channel.
-			if self.config.mqtt.enable_battery {
-				if let Some(concrete) = self.bc_camera_concrete() {
-					if let Err(e) = camera_tasks::battery_push_listener(
-						concrete,
-						self.config.name.clone(),
-						mqtt.clone(),
-						self.topic_prefix.clone(),
-						self.status_cache(),
-					)
-					.await
-					{
-						tracing::warn!(
-							camera = %self.config.name,
-							error = %e,
-							"Failed to install the battery push (252) handler"
-						);
-					}
-				}
-			}
+			// The camera-initiated battery push (252) handler is installed in
+			// `try_connect`, BEFORE the login exchange (see the note there):
+			// installing it here would miss the `BatteryInfoList` carried by
+			// the login reply and fail on a second AddHandler anyway.
 			if self.config.mqtt.enable_floodlight {
 				tasks.spawn(camera_tasks::floodlight_poller(
 					self.config.name.clone(),
@@ -1737,24 +1747,20 @@ impl CameraHandle {
 	/// probe after that would only prove the logout worked.
 	async fn sleep_probe_session_tasks(&self, driver: &dyn CameraDriver) {
 		let mut consecutive_timeouts = 0u32;
+		let mut verdict = camera_tasks::SleepProbeVerdict::Uncertain;
 		for _ in 0..camera_tasks::BATTERY_SLEEP_PROBE_HYSTERESIS {
-			let timed_out = camera_tasks::sleep_probe_once(driver).await;
-			let (next, verdict) = camera_tasks::advance_sleep_probe_counter(
+			let tick = camera_tasks::sleep_probe_once(driver).await;
+			let (next, step) = camera_tasks::advance_sleep_probe_counter(
 				consecutive_timeouts,
-				timed_out,
+				tick,
 				camera_tasks::BATTERY_SLEEP_PROBE_HYSTERESIS,
 			);
 			consecutive_timeouts = next;
+			verdict = step;
 			if verdict != camera_tasks::SleepProbeVerdict::Uncertain {
 				break;
 			}
 		}
-		let verdict = if consecutive_timeouts >= camera_tasks::BATTERY_SLEEP_PROBE_HYSTERESIS
-		{
-			camera_tasks::SleepProbeVerdict::Sleep
-		} else {
-			camera_tasks::SleepProbeVerdict::Awake
-		};
 		tracing::info!(
 			camera = %self.config.name,
 			verdict = ?verdict,
@@ -3512,7 +3518,7 @@ mod tests {
 		let mut config = minimal_camera_config("cam-sess");
 		// Pin the probe cadence to 1 s: this session test drives
 		// MAX_FAILURES probe failures inside a bounded timeout, and the
-		// production default (30 s, SPEC.md section 4 gap 4) would make
+		// production default (30 s, SPEC.md §7 gap 4) would make
 		// it wait minutes of virtual time. Test-only override.
 		config.probe_session_secs = 1;
 		config.mqtt.enable_motion = true;
@@ -3667,7 +3673,7 @@ mod tests {
 		let mut config = minimal_camera_config("cam-nobat");
 		// Pin the probe cadence to 1 s: this session test drives
 		// MAX_FAILURES probe failures inside a bounded timeout, and the
-		// production default (30 s, SPEC.md section 4 gap 4) would make
+		// production default (30 s, SPEC.md §7 gap 4) would make
 		// it wait minutes of virtual time. Test-only override.
 		config.probe_session_secs = 1;
 		config.mqtt.enable_battery = true;
@@ -3727,7 +3733,7 @@ mod tests {
 		let mut config = minimal_camera_config("cam-no-caps");
 		// Pin the probe cadence to 1 s: this session test drives
 		// MAX_FAILURES probe failures inside a bounded timeout, and the
-		// production default (30 s, SPEC.md section 4 gap 4) would make
+		// production default (30 s, SPEC.md §7 gap 4) would make
 		// it wait minutes of virtual time. Test-only override.
 		config.probe_session_secs = 1;
 		// No MQTT so publish paths short-circuit.
@@ -3793,12 +3799,12 @@ mod tests {
 					))
 				})
 				.build();
-				// Pin the probe cadence to 1 s (test-only; the production
-				// default is 30 s, SPEC.md section 4 gap 4) so this
-				// bounded-timeout session reaches MAX_FAILURES in virtual time.
-				let mut cfg_front_door_sess = minimal_camera_config("front_door");
-				cfg_front_door_sess.probe_session_secs = 1;
-				let handle = Arc::new(CameraHandle::new(
+			// Pin the probe cadence to 1 s (test-only; the production
+			// default is 30 s, SPEC.md §7 gap 4) so this
+			// bounded-timeout session reaches MAX_FAILURES in virtual time.
+			let mut cfg_front_door_sess = minimal_camera_config("front_door");
+			cfg_front_door_sess.probe_session_secs = 1;
+			let handle = Arc::new(CameraHandle::new(
 				cfg_front_door_sess,
 				CancellationToken::new(),
 				None,
@@ -3863,12 +3869,12 @@ mod tests {
 				))
 			})
 			.build();
-			// Pin the probe cadence to 1 s (test-only; the production
-			// default is 30 s, SPEC.md section 4 gap 4) so this
-			// bounded-timeout session reaches MAX_FAILURES in virtual time.
-			let mut cfg_front_door_sess = minimal_camera_config("front_door");
-			cfg_front_door_sess.probe_session_secs = 1;
-			let handle = Arc::new(CameraHandle::new(
+		// Pin the probe cadence to 1 s (test-only; the production
+		// default is 30 s, SPEC.md §7 gap 4) so this
+		// bounded-timeout session reaches MAX_FAILURES in virtual time.
+		let mut cfg_front_door_sess = minimal_camera_config("front_door");
+		cfg_front_door_sess.probe_session_secs = 1;
+		let handle = Arc::new(CameraHandle::new(
 			cfg_front_door_sess,
 			CancellationToken::new(),
 			None,
@@ -3937,12 +3943,12 @@ mod tests {
 					))
 				})
 				.build();
-				// Pin the probe cadence to 1 s (test-only; the production
-				// default is 30 s, SPEC.md section 4 gap 4) so this
-				// bounded-timeout session reaches MAX_FAILURES in virtual time.
-				let mut cfg_cam1_sess = minimal_camera_config("cam1");
-				cfg_cam1_sess.probe_session_secs = 1;
-				let handle = Arc::new(CameraHandle::new(
+			// Pin the probe cadence to 1 s (test-only; the production
+			// default is 30 s, SPEC.md §7 gap 4) so this
+			// bounded-timeout session reaches MAX_FAILURES in virtual time.
+			let mut cfg_cam1_sess = minimal_camera_config("cam1");
+			cfg_cam1_sess.probe_session_secs = 1;
+			let handle = Arc::new(CameraHandle::new(
 				cfg_cam1_sess,
 				CancellationToken::new(),
 				None,
@@ -3973,7 +3979,7 @@ mod tests {
 		let mut config = minimal_camera_config("cam-idle");
 		// Pin the probe cadence to 1 s: this session test drives
 		// MAX_FAILURES probe failures inside a bounded timeout, and the
-		// production default (30 s, SPEC.md section 4 gap 4) would make
+		// production default (30 s, SPEC.md §7 gap 4) would make
 		// it wait minutes of virtual time. Test-only override.
 		config.probe_session_secs = 1;
 		config.idle_disconnect = true;
@@ -4010,12 +4016,12 @@ mod tests {
 		use bairelay_neolink_core::bc::xml::Support;
 		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
-			// Pin the probe cadence to 1 s (test-only; the production
-			// default is 30 s, SPEC.md section 4 gap 4) so this
-			// bounded-timeout session reaches MAX_FAILURES in virtual time.
-			let mut cfg_cam1_sess = minimal_camera_config("cam1");
-			cfg_cam1_sess.probe_session_secs = 1;
-			let handle = Arc::new(CameraHandle::new(
+		// Pin the probe cadence to 1 s (test-only; the production
+		// default is 30 s, SPEC.md §7 gap 4) so this
+		// bounded-timeout session reaches MAX_FAILURES in virtual time.
+		let mut cfg_cam1_sess = minimal_camera_config("cam1");
+		cfg_cam1_sess.probe_session_secs = 1;
+		let handle = Arc::new(CameraHandle::new(
 			cfg_cam1_sess,
 			CancellationToken::new(),
 			None,
@@ -4078,7 +4084,7 @@ mod tests {
 		let mut config = crate::config::test_helpers::minimal_camera_config("cam1");
 		// Pin the probe cadence to 1 s: this session test drives
 		// MAX_FAILURES probe failures inside a bounded timeout, and the
-		// production default (30 s, SPEC.md section 4 gap 4) would make
+		// production default (30 s, SPEC.md §7 gap 4) would make
 		// it wait minutes of virtual time. Test-only override.
 		config.probe_session_secs = 1;
 		config.webhook = opt_in;

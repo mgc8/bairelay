@@ -543,8 +543,7 @@ impl BatteryLatch {
 
 	/// Record the give-up verdict.
 	pub(crate) fn latch(&self) {
-		*self.since.lock().unwrap_or_else(|p| p.into_inner()) =
-			Some(std::time::Instant::now());
+		*self.since.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
 		self.latched.store(true, Ordering::Release);
 	}
 
@@ -665,18 +664,17 @@ pub(crate) fn advance_battery_counter(
 	}
 }
 
-
 // ── Sleep probe (frame 253, hysteresis) ─────────────────────────────
 
 /// Timeout of the sleep-probe `battery_info()` request: nodelink's value
-/// (SPEC.md section 4.4 / NL `ReolinkBaichuanApi.ts:12080-12095`). A camera
+/// (SPEC.md §4.4 / NL `ReolinkBaichuanApi.ts:12080-12095`). A camera
 /// that answers slowly is still awake — the point of the probe is to tell
 /// *no answer at all* (radio down, deep sleep), not slowness.
 pub(crate) const BATTERY_SLEEP_PROBE_TIMEOUT: Duration = Duration::from_millis(700);
 
 /// Consecutive probe timeouts before a session is declared asleep. One
 /// timeout can be a lost datagram; three in a row on an already-quiet
-/// session is the sleep signal. Hysteresis per SPEC.md section 3.5 /
+/// session is the sleep signal. Hysteresis per SPEC.md §3.5 /
 /// nodelink issue #18: without it, a single dropped probe flips the
 /// camera asleep↔awake and the flapping wakes the radio it was meant to
 /// observe.
@@ -695,34 +693,63 @@ pub(crate) enum SleepProbeVerdict {
 	Sleep,
 }
 
-/// Pure hysteresis fold: whether one probe outcome counts as a timeout.
-/// Unit-testable with no camera.
+/// What one sleep probe outcome says about the radio.
 ///
-/// Tri-state on purpose: only a **timeout** is sleep evidence. Any
-/// answer — including a refusal (the camera replied) — proves the
-/// session is alive, and any other transport error says nothing about
-/// the radio, so it resets the streak like a success.
-pub(crate) fn classify_sleep_probe_tick<T>(outcome: &TickResult<T>) -> bool {
-	matches!(outcome, Err(_))
+/// Tri-state on purpose:
+/// - **Timeout** (`Err(Elapsed)`) is the only sleep evidence.
+/// - **Answer** (`Ok(Ok(_))` or a camera refusal) proves the session
+///   alive: the radio is up.
+/// - **Transport** (any other `Ok(Err(_))`: dropped connection, IO,
+///   unintelligible XML not a plain refusal) says nothing about sleep —
+///   neither conclusive awake nor sleep evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SleepProbeTick {
+	/// The camera answered (or refused): the session is alive.
+	Awake,
+	/// The probe timed out: sleep evidence.
+	Timeout,
+	/// A transport error: no evidence either way.
+	Transport,
+}
+
+/// Classify one probe outcome. Pure; unit-testable with no camera.
+pub(crate) fn classify_sleep_probe_tick<T>(outcome: &TickResult<T>) -> SleepProbeTick {
+	match outcome {
+		Ok(Ok(_)) => SleepProbeTick::Awake,
+		Ok(Err(CoreError::UnintelligibleReply { .. })) => SleepProbeTick::Awake,
+		Ok(Err(_)) => SleepProbeTick::Transport,
+		Err(_) => SleepProbeTick::Timeout,
+	}
 }
 
 /// Pure hysteresis fold: consecutive-timeout counter and verdict after
-/// one probe. Anything that is not a timeout resets the streak to 0.
+/// one probe.
+///
+/// - `Awake` (the camera answered) is a conclusive awake verdict and
+///   resets the streak;
+/// - `Timeout` increments the streak and declares `Sleep` at
+///   `hysteresis`, `Uncertain` below it;
+/// - `Transport` keeps the streak **unchanged** and leaves `Uncertain`
+///   — it is neither evidence of sleep nor a reply proving the radio up,
+///   so it must not reset the sleep streak nor declare awake.
 pub(crate) fn advance_sleep_probe_counter(
 	consecutive_timeouts: u32,
-	timed_out: bool,
+	tick: SleepProbeTick,
 	hysteresis: u32,
 ) -> (u32, SleepProbeVerdict) {
-	if !timed_out {
-		return (0, SleepProbeVerdict::Awake);
+	match tick {
+		SleepProbeTick::Awake => (0, SleepProbeVerdict::Awake),
+		SleepProbeTick::Transport => (consecutive_timeouts, SleepProbeVerdict::Uncertain),
+		SleepProbeTick::Timeout => {
+			let next = consecutive_timeouts.saturating_add(1);
+			let verdict = if next >= hysteresis {
+				SleepProbeVerdict::Sleep
+			} else {
+				SleepProbeVerdict::Uncertain
+			};
+			(next, verdict)
+		}
 	}
-	let next = consecutive_timeouts.saturating_add(1);
-	let verdict = if next >= hysteresis {
-		SleepProbeVerdict::Sleep
-	} else {
-		SleepProbeVerdict::Uncertain
-	};
-	(next, verdict)
 }
 
 /// One sleep probe: a single `battery_info()` (frame 253) under
@@ -734,40 +761,40 @@ pub(crate) fn advance_sleep_probe_counter(
 /// the nodelink issue #18 "perpetual sleeping/awake cycle" trap —
 /// probing keeps the radio awake and burns the battery the probe was
 /// meant to measure.
-pub(crate) async fn sleep_probe_once(camera: &dyn CameraDriver) -> bool {
+pub(crate) async fn sleep_probe_once(camera: &dyn CameraDriver) -> SleepProbeTick {
 	let outcome: TickResult<()> =
 		tokio::time::timeout(BATTERY_SLEEP_PROBE_TIMEOUT, camera.battery_info())
 			.await
-		.map(|r| r.map(|_| ()));
+			.map(|r| r.map(|_| ()));
 	classify_sleep_probe_tick(&outcome)
 }
 
 /// Ceiling of one on-demand `query/sleep` dispatch: at most this many
-/// probes before the dispatcher stops and reports its last verdict.
-/// The hysteresis itself only needs [`BATTERY_SLEEP_PROBE_HYSTERESIS`]
-/// consecutive timeouts to declare `Sleep` (or one answer to declare
-/// `Awake`); the ceiling bounds a pathological session that answers
-/// slowly, resets the streak every time, and would otherwise keep the
-/// dispatch (and the wake lock) held for minutes.
+/// probes before the dispatcher stops and reports `Uncertain`. The
+/// hysteresis needs [`BATTERY_SLEEP_PROBE_HYSTERESIS`] consecutive
+/// timeouts to declare `Sleep`, or one answer to declare `Awake`; the
+/// ceiling is reachable because a transport error (`SleepProbeTick::Transport`)
+/// leaves the streak unchanged, so a session stuck in transport errors
+/// walks the ceiling and reports `Uncertain` — the honest "not enough
+/// evidence" verdict.
 pub(crate) const SLEEP_PROBE_MAX_QUERIES: u32 = 5;
 
 /// Run the hysteresis sleep probe as a bounded loop and return the final
-/// verdict. Same hysteresis as the teardown probe (see
-/// [`advance_sleep_probe_counter`]): one answer is `Awake` immediately,
-/// [`BATTERY_SLEEP_PROBE_HYSTERESIS`] consecutive timeouts (`BATTERY_SLEEP_PROBE_TIMEOUT`
-/// each) declare `Sleep`. When neither verdict lands within
-/// [`SLEEP_PROBE_MAX_QUERIES`] probes, the loop stops and reports
-/// [`SleepProbeVerdict::Uncertain`] — the operator asked a question and
-/// must get an answer, even an honest "not enough evidence".
+/// verdict.
+///
+/// The loop stops on a conclusive verdict (`Awake` on the first answer,
+/// `Sleep` at [`BATTERY_SLEEP_PROBE_HYSTERESIS`] consecutive timeouts —
+/// the same rule as the teardown probe, see [`advance_sleep_probe_counter`]),
+/// or on the [`SLEEP_PROBE_MAX_QUERIES`] probe ceiling. When it stops
+/// without a verdict it reports [`SleepProbeVerdict::Uncertain`] — the
+/// operator asked a question and must get an answer, even an honest
+/// "not enough evidence" (a session stuck in transport errors).
 pub(crate) async fn sleep_probe_bounded(camera: &dyn CameraDriver) -> SleepProbeVerdict {
 	let mut consecutive_timeouts = 0u32;
 	for _ in 0..SLEEP_PROBE_MAX_QUERIES {
-		let timed_out = sleep_probe_once(camera).await;
-		let (next, verdict) = advance_sleep_probe_counter(
-			consecutive_timeouts,
-			timed_out,
-			BATTERY_SLEEP_PROBE_HYSTERESIS,
-		);
+		let tick = sleep_probe_once(camera).await;
+		let (next, verdict) =
+			advance_sleep_probe_counter(consecutive_timeouts, tick, BATTERY_SLEEP_PROBE_HYSTERESIS);
 		consecutive_timeouts = next;
 		if verdict != SleepProbeVerdict::Uncertain {
 			return verdict;
@@ -893,11 +920,21 @@ pub(crate) const BATTERY_PUSH_MIN_INTERVAL: Duration = Duration::from_secs(60);
 /// Shared state of the 252 push handler: throttling bookkeeping plus
 /// the publishing handles. `std::sync::Mutex` because the handler runs
 /// synchronously inside the connection's dispatch task.
-struct BatteryPushState {
+struct BatteryPushThrottle {
 	/// When the last push publication happened.
-	last_publish: std::sync::Mutex<Option<std::time::Instant>>,
+	last_publish: Option<std::time::Instant>,
 	/// The `batteryPercent` of the last published push.
-	last_percent: std::sync::Mutex<Option<u32>>,
+	last_percent: Option<u32>,
+}
+
+/// Shared state of the 252 push handler: throttling bookkeeping plus
+/// the publishing handles. `std::sync::Mutex` because the handler runs
+/// synchronously inside the connection's dispatch task.
+struct BatteryPushState {
+	/// Both throttle fields live behind ONE mutex, so the check and the
+	/// record of the publish decision cannot interleave between two
+	/// spawned publications.
+	throttle: std::sync::Mutex<BatteryPushThrottle>,
 	camera_name: String,
 	status_cache: Arc<StatusCache>,
 	mqtt: SharedMqttClient,
@@ -934,7 +971,7 @@ fn push_publish_due(
 /// The camera emits 252 on login and on low-battery events — and, on
 /// some firmwares, once per second while a stream is open. Publications
 /// are therefore rate-limited: at most one publish per
-/// [`BATTERY_PUSH_MIN_INTERVAL`], unless `batteryPercent` changed since
+/// `BATTERY_PUSH_MIN_INTERVAL`, unless `batteryPercent` changed since
 /// the last publish (a real change is worth publishing at once). The
 /// poller (frame 253) stays the source of truth for the level; this
 /// listener only keeps the states fresher between polls.
@@ -949,8 +986,10 @@ pub async fn battery_push_listener(
 	status_cache: Arc<StatusCache>,
 ) -> Result<(), bairelay_neolink_core::Error> {
 	let state = Arc::new(BatteryPushState {
-		last_publish: std::sync::Mutex::new(None),
-		last_percent: std::sync::Mutex::new(None),
+		throttle: std::sync::Mutex::new(BatteryPushThrottle {
+			last_publish: None,
+			last_percent: None,
+		}),
 		camera_name: camera_name.clone(),
 		status_cache,
 		mqtt,
@@ -985,23 +1024,29 @@ async fn publish_battery_push(
 	publisher: &StatusPublisher<'_>,
 	push: bairelay_neolink_core::bc_protocol::BatteryPush,
 ) -> Result<(), bairelay_mqtt::MqttError> {
-	{
-		let last_publish = state.last_publish.lock().unwrap_or_else(|p| p.into_inner());
-		let last_percent = state.last_percent.lock().unwrap_or_else(|p| p.into_inner());
+	// Decide and record under a single guard: a check-then-act split across
+	// two lock scopes let two concurrent 252 frames both read "due" and
+	// publish twice. The throttle is recorded before the (awaiting) broker
+	// calls so later frames see it; a publish failure leaves the throttle
+	// set — a retried push waits for the interval or a percent change.
+	let due = {
+		let mut t = state.throttle.lock().unwrap_or_else(|p| p.into_inner());
 		let due = push_publish_due(
-			*last_publish,
-			*last_percent,
+			t.last_publish,
+			t.last_percent,
 			push.battery_percent,
 			std::time::Instant::now(),
 			BATTERY_PUSH_MIN_INTERVAL,
 		);
-		if !due {
-			return Ok(());
+		if due {
+			t.last_publish = Some(std::time::Instant::now());
+			t.last_percent = push.battery_percent;
 		}
+		due
+	};
+	if !due {
+		return Ok(());
 	}
-	*state.last_publish.lock().unwrap_or_else(|p| p.into_inner()) =
-		Some(std::time::Instant::now());
-	*state.last_percent.lock().unwrap_or_else(|p| p.into_inner()) = push.battery_percent;
 
 	// Level: only when the camera printed the tag (no fabricated
 	// default), same topic and format as the poller.
@@ -1017,7 +1062,6 @@ async fn publish_battery_push(
 	crate::settings::publish_battery(&mut sink, &push.info).await;
 	Ok(())
 }
-
 
 // ── Preview Poller ───────────────────────────────────────────────────
 
@@ -2050,31 +2094,54 @@ mod tests {
 
 	/// The pure fold: `Sleep` only after N consecutive timeouts,
 	/// `Uncertain` below the threshold, `Awake` on the first answer,
-	/// and any answer resets the streak.
+	/// transport errors leave the streak unchanged, and any answer resets
+	/// the streak.
 	#[test]
 	fn sleep_probe_hysteresis_declares_sleep_only_after_n_timeouts() {
 		let n = BATTERY_SLEEP_PROBE_HYSTERESIS;
 		assert_eq!(n, 3, "the hysteresis constant is part of the contract");
 
 		// Below the threshold: not sleep yet.
-		let (streak, verdict) = advance_sleep_probe_counter(0, true, n);
+		let (streak, verdict) = advance_sleep_probe_counter(0, SleepProbeTick::Timeout, n);
 		assert_eq!((streak, verdict), (1, SleepProbeVerdict::Uncertain));
-		let (streak, verdict) = advance_sleep_probe_counter(streak, true, n);
+		let (streak, verdict) = advance_sleep_probe_counter(streak, SleepProbeTick::Timeout, n);
 		assert_eq!((streak, verdict), (2, SleepProbeVerdict::Uncertain));
 
 		// The threshold: sleep.
-		let (streak, verdict) = advance_sleep_probe_counter(streak, true, n);
+		let (streak, verdict) = advance_sleep_probe_counter(streak, SleepProbeTick::Timeout, n);
 		assert_eq!((streak, verdict), (3, SleepProbeVerdict::Sleep));
 
 		// One answer anywhere clears the streak and declares awake.
-		let (streak, verdict) = advance_sleep_probe_counter(2, false, n);
+		let (streak, verdict) = advance_sleep_probe_counter(2, SleepProbeTick::Awake, n);
 		assert_eq!((streak, verdict), (0, SleepProbeVerdict::Awake));
+
+		// A transport error keeps the streak and stays uncertain: it is
+		// neither sleep evidence nor proof the radio is up.
+		let (streak, verdict) = advance_sleep_probe_counter(2, SleepProbeTick::Transport, n);
+		assert_eq!((streak, verdict), (2, SleepProbeVerdict::Uncertain));
 
 		// A timeout after an answer starts over: no accumulation
 		// across gaps.
-		let (streak, _) = advance_sleep_probe_counter(0, false, n);
-		let (streak, verdict) = advance_sleep_probe_counter(streak, true, n);
+		let (streak, _) = advance_sleep_probe_counter(0, SleepProbeTick::Awake, n);
+		let (streak, verdict) = advance_sleep_probe_counter(streak, SleepProbeTick::Timeout, n);
 		assert_eq!((streak, verdict), (1, SleepProbeVerdict::Uncertain));
+	}
+
+	/// A session stuck in transport errors never answers and never times
+	/// out cleanly: the bounded loop stops on the probe ceiling and reports
+	/// `Uncertain` — the genuinely reachable ceiling verdict.
+	#[tokio::test]
+	async fn sleep_probe_bounded_reports_uncertain_on_transport_errors() {
+		// A driver that answers every probe with a non-refusal transport
+		// error: neither a timeout (sleep evidence) nor a reply (awake).
+		// The fold leaves the streak unchanged, so the bounded loop walks
+		// the probe ceiling and returns `Uncertain` — the genuinely reachable
+		// ceiling verdict (this is why `uncertain` exists).
+		let fake = FakeCameraBuilder::new()
+			.with_battery_info(|| Err(CoreError::Other("transport down")))
+			.build();
+		let verdict = sleep_probe_bounded(&*fake).await;
+		assert_eq!(verdict, SleepProbeVerdict::Uncertain);
 	}
 
 	/// Only a transport timeout counts; an answer (even a refusal)
@@ -2087,21 +2154,29 @@ mod tests {
 		let ok: TickResult<BatteryInfo> = Ok(Ok(BatteryInfo::default()));
 		let refused: TickResult<BatteryInfo> = Ok(Err(battery_refused()));
 		// Real timeout outcome: a `pending()` camera under tokio's time.
-		let transport: TickResult<BatteryInfo> = Err(
-			tokio::time::timeout(
-				Duration::from_millis(1),
-				tokio::time::sleep(Duration::from_secs(60)),
-			)
-			.await
-			.unwrap_err(),
-		);
+		let transport: TickResult<BatteryInfo> = Err(tokio::time::timeout(
+			Duration::from_millis(1),
+			tokio::time::sleep(Duration::from_secs(60)),
+		)
+		.await
+		.unwrap_err());
 
-		assert!(!classify_sleep_probe_tick(&ok), "an answer is not a timeout");
-		assert!(
-			!classify_sleep_probe_tick(&refused),
+		assert_eq!(classify_sleep_probe_tick(&ok), SleepProbeTick::Awake);
+		assert_eq!(
+			classify_sleep_probe_tick(&refused),
+			SleepProbeTick::Awake,
 			"a refusal is an answer: the radio is up"
 		);
-		assert!(classify_sleep_probe_tick(&transport), "only the timeout is sleep evidence");
+		assert_eq!(
+			classify_sleep_probe_tick(&transport),
+			SleepProbeTick::Timeout,
+			"only the timeout is sleep evidence"
+		);
+		let other_transport: TickResult<BatteryInfo> = Ok(Err(CoreError::Other("dropped")));
+		assert_eq!(
+			classify_sleep_probe_tick(&other_transport),
+			SleepProbeTick::Transport
+		);
 	}
 
 	/// The constants pin the nodelink values: 700 ms probe, hysteresis 3.

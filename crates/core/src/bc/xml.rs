@@ -2199,10 +2199,18 @@ pub struct BatteryInfo {
 	#[serde(default, rename = "channelId")]
 	pub channel_id: u8,
 	/// Charge status known values, "chargeComplete", "charging", "none",
-	#[serde(default, rename = "chargeStatus", skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		rename = "chargeStatus",
+		skip_serializing_if = "Option::is_none"
+	)]
 	pub charge_status: Option<String>,
 	/// Status of charging port known values: "solarPanel"
-	#[serde(default, rename = "adapterStatus", skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		rename = "adapterStatus",
+		skip_serializing_if = "Option::is_none"
+	)]
 	pub adapter_status: Option<String>,
 	/// Voltage
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2214,14 +2222,59 @@ pub struct BatteryInfo {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub temperature: Option<i32>,
 	/// % charge from 0-100
-	#[serde(default, rename = "batteryPercent", skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		rename = "batteryPercent",
+		skip_serializing_if = "Option::is_none"
+	)]
 	pub battery_percent: Option<u32>,
 	/// Low power flag. Known values 0, 1 (0=false)
 	#[serde(default, rename = "lowPower", skip_serializing_if = "Option::is_none")]
 	pub low_power: Option<u32>,
 	/// Battery version info: Known values 2
-	#[serde(default, rename = "batteryVersion", skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		rename = "batteryVersion",
+		skip_serializing_if = "Option::is_none"
+	)]
 	pub battery_version: Option<u32>,
+	/// Power-supply status (`powerSupplyStatus`, e.g. "normal") — the
+	/// field the official app (`EPowerSupplyStatus.NORMAL`) uses to tell
+	/// adapter-powered from battery operation. Observed in SDK strings
+	/// (`[so@0x22db5e]`), reolink_aio (`baichuan.py:1183`), and in the app
+	/// bundle's BatteryInfo consumers.
+	#[serde(
+		default,
+		rename = "powerSupplyStatus",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub power_supply_status: Option<String>,
+	/// Battery chemistry kind (`batteryType`, e.g. "dry") — the app's
+	/// `isDryBattery` check. Observed in SDK strings (`[so@0x24665d]`)
+	/// and the `remoteGetBatteryType` API.
+	#[serde(
+		default,
+		rename = "batteryType",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub battery_type: Option<String>,
+	/// Low-battery threshold (`lowBatteryThreshold`). Observed in SDK
+	/// strings (`[so@0x245332]`); RCLI lists the same field on the
+	/// 252/253 payload.
+	#[serde(
+		default,
+		rename = "lowBatteryThreshold",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub low_battery_threshold: Option<u32>,
+	/// Super-low-power flag (`superLowPower`). Observed in SDK strings
+	/// (`[so@0x245346]`) — the app's deep low-power state.
+	#[serde(
+		default,
+		rename = "superLowPower",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub super_low_power: Option<u32>,
 }
 
 /// The ability battery info

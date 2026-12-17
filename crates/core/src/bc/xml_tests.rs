@@ -117,6 +117,10 @@ fn xml_battery_info_roundtrip_preserves_all_fields() {
 		<batteryPercent>87</batteryPercent>
 		<lowPower>0</lowPower>
 		<batteryVersion>2</batteryVersion>
+		<powerSupplyStatus>normal</powerSupplyStatus>
+		<batteryType>dry</batteryType>
+		<lowBatteryThreshold>20</lowBatteryThreshold>
+		<superLowPower>1</superLowPower>
 		</BatteryInfo>
 		</body>"#
 	);
@@ -128,6 +132,10 @@ fn xml_battery_info_roundtrip_preserves_all_fields() {
 	assert_eq!(bi.voltage, Some(4150));
 	assert_eq!(bi.current, Some(-250));
 	assert_eq!(bi.battery_percent, Some(87));
+	assert_eq!(bi.power_supply_status.as_deref(), Some("normal"));
+	assert_eq!(bi.battery_type.as_deref(), Some("dry"));
+	assert_eq!(bi.low_battery_threshold, Some(20));
+	assert_eq!(bi.super_low_power, Some(1));
 }
 
 #[test]

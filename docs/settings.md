@@ -122,6 +122,8 @@ restart.
 | `{prefix}/{cam}/status/{family}/reason` | out | why a family is read-only, or why a read failed |
 | `{prefix}/{cam}/query/settings` | in | re-read every family (one wake window) |
 | `{prefix}/{cam}/query/settings/{family}` | in | re-read one family |
+| `{prefix}/{cam}/query/sleep` | in | on-demand sleep probe (253, 700 ms, hysteresis 3, bounded 5 probes) — payload ignored |
+| `{prefix}/{cam}/status/sleep_verdict` | out | retained sleep verdict `awake` / `sleep` / `uncertain` from `query/sleep` |
 | `{prefix}/{cam}/status/burst` | out | what the last read burst did, as JSON |
 
 A control message is validated **before** anything is sent: an out-of-range
@@ -445,6 +447,10 @@ topic — did not happen here, and `topic_names_match_spec` plus
 | Température batterie | Battery temperature |
 | État de charge | Charge status |
 | Batterie faible | Battery low |
+| État de l'alimentation | Power supply status |
+| Type de batterie | Battery type |
+| Seuil batterie faible | Low battery threshold |
+| Très faible consommation | Super low power |
 | Carillons appairés | Paired chimes |
 | Volume du carillon | Chime volume |
 | Mélodie du carillon | Chime melody |

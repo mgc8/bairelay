@@ -937,6 +937,52 @@ pub const SPECS: &[EntitySpec] = &[
 			device_class: Some("battery"),
 		},
 	},
+	EntitySpec {
+		feature: Feature::BatteryExtra,
+		family: "battery",
+		leaf: "power_supply_status",
+		label: "Power supply status",
+		icon: Some("mdi:power-plug"),
+		kind: EntityKind::StateSensor {
+			unit: None,
+			device_class: None,
+			class: None,
+		},
+	},
+	EntitySpec {
+		feature: Feature::BatteryExtra,
+		family: "battery",
+		leaf: "battery_type",
+		label: "Battery type",
+		icon: Some("mdi:battery-unknown"),
+		kind: EntityKind::StateSensor {
+			unit: None,
+			device_class: None,
+			class: None,
+		},
+	},
+	EntitySpec {
+		feature: Feature::BatteryExtra,
+		family: "battery",
+		leaf: "low_battery_threshold",
+		label: "Low battery threshold",
+		icon: Some("mdi:battery-outline"),
+		kind: EntityKind::StateSensor {
+			unit: Some("%"),
+			device_class: None,
+			class: Some("measurement"),
+		},
+	},
+	EntitySpec {
+		feature: Feature::BatteryExtra,
+		family: "battery",
+		leaf: "super_low_power",
+		label: "Super low power",
+		icon: Some("mdi:battery-alert-variant-outline"),
+		kind: EntityKind::FlagSensor {
+			device_class: Some("battery"),
+		},
+	},
 	// ── Carillon (483-487 / 609 / 610) ─────────────────────────────────
 	EntitySpec {
 		feature: Feature::Chime,

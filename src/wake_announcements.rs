@@ -130,7 +130,7 @@ const REASON_BUTTON: u32 = 19;
 ///
 /// This is a bound on plausibility, not a dedupe: it refuses what cannot credibly be
 /// a press, and proves nothing about what it lets through.
-const MAX_PRESS_DURATION_MS: u64 = 180_000;
+const MAX_PRESS_DURATION_MS: u64 = 30_000;
 
 /// Drain announcements until cancellation and read the camera that announced
 /// itself. Call once, from the binary, with the same camera map the MQTT dispatch
@@ -661,7 +661,7 @@ mod tests {
 	/// press-free announcement all the way to the broker.
 	#[tokio::test]
 	async fn the_119_second_announcement_that_ended_the_wake_session_is_not_a_press() {
-		let ghost = said(4, Some(19), Some(240_000));
+		let ghost = said(4, Some(19), Some(119_449));
 		assert!(
 			!is_press(&ghost),
 			"a button activity that outlasted the session is the session ending, not a press"

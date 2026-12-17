@@ -518,11 +518,46 @@ pub(crate) async fn publish_battery(out: &mut Sink<'_>, cfg: &BatteryInfo) {
 	put(out, Family::Battery, "current", current.as_deref()).await;
 	let temperature = cfg.temperature.map(|v| v.to_string());
 	put(out, Family::Battery, "temperature", temperature.as_deref()).await;
-	put(out, Family::Battery, "charge_status", cfg.charge_status.as_deref()).await;
+	put(
+		out,
+		Family::Battery,
+		"charge_status",
+		cfg.charge_status.as_deref(),
+	)
+	.await;
 	let low_power = cfg.low_power.map(|v| v.to_string());
 	put(out, Family::Battery, "low_power", low_power.as_deref()).await;
+	put(
+		out,
+		Family::Battery,
+		"power_supply_status",
+		cfg.power_supply_status.as_deref(),
+	)
+	.await;
+	put(
+		out,
+		Family::Battery,
+		"battery_type",
+		cfg.battery_type.as_deref(),
+	)
+	.await;
+	let threshold = cfg.low_battery_threshold.map(|v| v.to_string());
+	put(
+		out,
+		Family::Battery,
+		"low_battery_threshold",
+		threshold.as_deref(),
+	)
+	.await;
+	let super_low = cfg.super_low_power.map(|v| v.to_string());
+	put(
+		out,
+		Family::Battery,
+		"super_low_power",
+		super_low.as_deref(),
+	)
+	.await;
 }
-
 
 /// The list of paired chimes, as JSON.
 ///
@@ -769,6 +804,9 @@ pub(crate) fn cause(err: &Error) -> String {
 			format!("the camera refused the command (code {code}) - it answered: {detail}")
 		}
 		Error::CameraLoginFail => "the camera refused the login".to_string(),
+		Error::CameraLoginBusy { code } => {
+			format!("the camera is busy with another client (login code {code})")
+		}
 		Error::ConnectionUnavailable | Error::CannotInitCamera => {
 			"the camera is unreachable".to_string()
 		}

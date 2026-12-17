@@ -940,12 +940,12 @@ mod tests {
 				"battery config was emitted despite enable_flags.battery = false: {topic}"
 			);
 		}
-		// Battery level sensor (legacy) plus the five extra battery states
-		// share the 253 frame and the flag: 18 + SPECS − 6, minus the chime's button,
-		// which has no state to publish before a read.
+		// Battery level sensor (legacy) plus the nine extra battery states
+		// share the 253 frame and the flag: 18 - 10 = 8 legacy entities, then
+		// SPECS minus its buttons — the battery-extras rows vanish with the flag.
 		assert_eq!(
 			out.len(),
-			12 + crate::discovery::settings::SPECS.len() - specs_without_state()
+			8 + crate::discovery::settings::SPECS.len() - specs_without_state()
 		);
 	}
 

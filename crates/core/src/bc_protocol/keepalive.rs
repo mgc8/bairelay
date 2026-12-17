@@ -10,7 +10,7 @@ impl BcCamera {
 	/// a message ID rather than setting a message number and
 	/// responding to it
 	///
-	/// SPEC.md section 3.1 (gap 1): on battery (Baichuan) cameras the
+	/// SPEC.md §3.1 (gap 1): on battery (Baichuan) cameras the
 	/// *camera* emits this heartbeat (cmd 234) and the client MUST answer
 	/// it — reolink_aio `base_protocol.py:188-203` replies with an empty
 	/// cmd-234 frame and responseCode 200, nodelink answers D2C_HB the
@@ -101,7 +101,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn keepalive_handler_answers_on_the_connection_channel() {
-		// SPEC.md section 3.1 (gap 1): the camera emits cmd 234 and
+		// SPEC.md §3.1 (gap 1): the camera emits cmd 234 and
 		// expects a 200 answer. This test proves the reply actually
 		// leaves the connection: the handler dispatch pushes it onto
 		// the BcConnection sink, which in the mock is the channel the
@@ -125,15 +125,12 @@ mod tests {
 					BcBody::ModernMsg(ModernMsg::default()),
 					"reply body must be empty, like the reference clients"
 				);
-				recorder
-					.lock()
-					.unwrap()
-					.push((
-						reply.meta.msg_id,
-						reply.meta.msg_num,
-						reply.meta.response_code,
-						reply.meta.class,
-					));
+				recorder.lock().unwrap().push((
+					reply.meta.msg_id,
+					reply.meta.msg_num,
+					reply.meta.response_code,
+					reply.meta.class,
+				));
 				reply
 			})
 			.build()

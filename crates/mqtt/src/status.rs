@@ -215,6 +215,15 @@ impl<'a> StatusPublisher<'a> {
 		self.client.publish_retained(&topic, b"unknown").await
 	}
 
+	/// Publish the sleep-probe verdict (`awake` / `sleep` / `uncertain`) retained
+	/// on [`topics::status_sleep_verdict`].
+	pub async fn publish_sleep_verdict(&self, verdict: &str) -> Result<(), MqttError> {
+		let topic = topics::status_sleep_verdict(&self.topic_prefix, &self.camera_name);
+		self.client
+			.publish_retained(&topic, verdict.as_bytes())
+			.await
+	}
+
 	/// Publish battery level as a percentage string (retained).
 	pub async fn publish_battery_level(&self, percent: u8) -> Result<(), MqttError> {
 		let clamped = percent.min(100);

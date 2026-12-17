@@ -45,6 +45,9 @@ pub(crate) struct DiscoveryResult {
 	nc: Option<i64>,
 	/// sigV3 ECDHE offer (`pl` line) from the handshake (account cameras only).
 	pl: Option<String>,
+	/// Negotiated timing block from the `D2C_C_R` reply (`<timer>`), if
+	/// the camera sent one on a direct connect. `None` otherwise.
+	timer: Option<crate::bcudp::xml::Timer>,
 }
 
 impl DiscoveryResult {

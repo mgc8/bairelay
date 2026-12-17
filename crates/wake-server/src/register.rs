@@ -20,7 +20,7 @@ use crate::packet::{decode_discovery, encode_discovery, random_sid};
 use crate::registry::{CameraRegistry, SessionAnchors};
 use crate::WakeServerError;
 
-// SPEC.md sections 2.1.2 / 4 (gap 5): the wake flow documented for
+// SPEC.md §2.1.2 / §7 gap 5: the wake flow documented for
 // BC3.0 cameras is a broadcast on UDP port 2026 with a byte-for-byte
 // UID match (rcli "BC3.0 F.2 wake packet", magic BCWK shared with
 // BCDI discovery). This register server does NOT implement it:

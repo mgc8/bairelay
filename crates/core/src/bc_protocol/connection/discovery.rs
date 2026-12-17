@@ -54,6 +54,10 @@ struct ConnectResult {
 	nc: Option<i64>,
 	/// sigV3 ECDHE offer (`pl` line) from the handshake (account cameras only).
 	pl: Option<String>,
+	/// Negotiated timing block from the `D2C_C_R` reply (`<timer>`), if
+	/// the camera sent one. `None` on non-direct paths — the default
+	/// heartbeat cadence applies then.
+	timer: Option<Timer>,
 }
 
 #[derive(Debug, Clone)]
@@ -405,7 +409,7 @@ impl Discoverer {
 			msg.tid
 		);
 
-		let (camera_address, camera_id, nc, pl) = self
+		let (camera_address, camera_id, nc, pl, timer) = self
 			.retry_send(msg, addr, |bc, addr| match bc {
 				UdpDiscovery {
 					tid: _,
@@ -415,6 +419,7 @@ impl Discoverer {
 							cid,
 							ref pl,
 							nc,
+							timer,
 							..
 						}),
 				} if cid == client_id => {
@@ -422,7 +427,8 @@ impl Discoverer {
 					// Carry the sigV3 handshake nonce + ECDHE offer out to the
 					// login layer (the sigV3 login is keyed by these). No
 					// globals — they ride the per-camera DiscoveryResult.
-					Some((addr, did, nc, pl.clone()))
+					// The negotiated <timer> rides there too (hb cadence).
+					Some((addr, did, nc, pl.clone(), timer))
 				}
 				n => {
 					log::debug!("Got unexpected reply: {:?}", n);
@@ -445,6 +451,7 @@ impl Discoverer {
 			sid: 0,
 			nc,
 			pl,
+			timer: Some(timer),
 		};
 		self.keep_alive_device(tid, &result).await;
 
@@ -731,6 +738,7 @@ impl Discoverer {
 			// Relay/map/remote paths don't carry a sigV3 handshake.
 			nc: None,
 			pl: None,
+			timer: None,
 		};
 
 		// Confirm local to register
@@ -844,6 +852,7 @@ impl Discoverer {
 			// Relay/map/remote paths don't carry a sigV3 handshake.
 			nc: None,
 			pl: None,
+			timer: None,
 		};
 
 		// Confirm map to register
@@ -902,6 +911,7 @@ impl Discoverer {
 			// Relay/map/remote paths don't carry a sigV3 handshake.
 			nc: None,
 			pl: None,
+			timer: None,
 		};
 
 		let permit = self
@@ -984,6 +994,7 @@ impl Discoverer {
 			// Relay/map/remote paths don't carry a sigV3 handshake.
 			nc: None,
 			pl: None,
+			timer: None,
 		};
 
 		// Confirm relay to register
@@ -1013,7 +1024,18 @@ impl Discoverer {
 		let camera_id = connect_result.camera_id;
 		let addr = connect_result.addr;
 		let mut sender = ArcFramedSocket::new(self.socket.clone(), BcUdpCodex::new());
-		let mut interval = interval(Duration::from_secs(1));
+		// The camera's negotiated `<timer><hb>` sets the outgoing C2D_HB
+		// cadence when it sent one on a direct connect; the default stays
+		// the 1 s nodelink cadence (BcUdpStream.ts:1769-1778). `hb` is
+		// milliseconds — nodelink's sample carries 20000.
+		let hb_interval = connect_result
+			.timer
+			.as_ref()
+			.and_then(Timer::heartbeat_ms)
+			.map(Duration::from_millis)
+			.filter(|d| *d >= Duration::from_secs(1))
+			.unwrap_or(Duration::from_secs(1));
+		let mut interval = interval(hb_interval);
 		let thread_cancel = self.cancel.clone();
 		self.handle.write().await.spawn(async move {
 			tokio::select! {
@@ -1255,6 +1277,7 @@ impl Discovery {
 			addr: connect_result.addr,
 			camera_id: connect_result.camera_id,
 			client_id: connect_result.client_id,
+			timer: connect_result.timer,
 		})
 	}
 
@@ -1288,6 +1311,7 @@ impl Discovery {
 			addr: connect_result.addr,
 			client_id: self.client_id,
 			camera_id: connect_result.camera_id,
+			timer: connect_result.timer,
 		})
 	}
 
@@ -1311,6 +1335,7 @@ impl Discovery {
 			addr: connect_result.addr,
 			client_id: self.client_id,
 			camera_id: connect_result.camera_id,
+			timer: connect_result.timer,
 		})
 	}
 
@@ -1331,6 +1356,7 @@ impl Discovery {
 			addr: connect_result.addr,
 			client_id: self.client_id,
 			camera_id: connect_result.camera_id,
+			timer: connect_result.timer,
 		})
 	}
 }
@@ -1620,6 +1646,7 @@ pub(crate) mod test_support {
 			camera_id: 2,
 			nc: None,
 			pl: None,
+			timer: None,
 		}
 	}
 
@@ -1633,6 +1660,7 @@ pub(crate) mod test_support {
 			camera_id: 2,
 			nc: Some(42),
 			pl: Some("V=1;P2=v3;P4=k".to_string()),
+			timer: None,
 		};
 		assert_eq!(
 			dr.take_sigv3_handshake(),

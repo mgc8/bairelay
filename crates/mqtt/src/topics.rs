@@ -54,13 +54,15 @@ pub fn status_battery(prefix: &str, cam: &str) -> String {
 
 /// The sleep-probe verdict of an on-demand query: `awake`, `sleep`, or
 /// `uncertain` (the probe ceiling was reached without a clear verdict):
-/// `{prefix}/{cam}/status/sleep`.
+/// `{prefix}/{cam}/status/sleep_verdict`.
 ///
-/// New topic by design, for the on-demand `query/sleep` command only: the
-/// teardown probe stays log-only, and no Home Assistant discovery entity is
-/// declared for this one yet (out of scope of the feature).
-pub fn status_sleep(prefix: &str, cam: &str) -> String {
-	format!("{prefix}/{cam}/status/sleep")
+/// Deliberately NOT `status/sleep`: that parent topic is the
+/// settings family `sleep` (`status/sleep/state`, `status/sleep/json`),
+/// and an MQTT subscription on `status/sleep/#` would capture both the
+/// verdict and the settings leaves. The `_verdict` leaf is separate on
+/// purpose; no Home Assistant discovery entity is declared for it yet.
+pub fn status_sleep_verdict(prefix: &str, cam: &str) -> String {
+	format!("{prefix}/{cam}/status/sleep_verdict")
 }
 
 /// Preview image (base64 JPEG): `{prefix}/{cam}/status/preview`
@@ -180,7 +182,7 @@ pub fn query_battery(prefix: &str, cam: &str) -> String {
 
 /// Request an on-demand sleep probe: `{prefix}/{cam}/query/sleep`.
 /// The payload is empty or whatever -- the topic alone is the command.
-/// The verdict is published (retained) on [`status_sleep`].
+/// The verdict is published (retained) on [`status_sleep_verdict`].
 pub fn query_sleep(prefix: &str, cam: &str) -> String {
 	format!("{prefix}/{cam}/query/sleep")
 }
@@ -359,8 +361,17 @@ mod tests {
 	fn the_sleep_probe_topics_follow_the_existing_shape() {
 		assert_eq!(query_sleep("bairelay", "cam1"), "bairelay/cam1/query/sleep");
 		assert_eq!(
-			status_sleep("bairelay", "cam1"),
-			"bairelay/cam1/status/sleep"
+			status_sleep_verdict("bairelay", "cam1"),
+			"bairelay/cam1/status/sleep_verdict"
+		);
+		// The verdict must not collide with the `sleep` settings family
+		// (`status/sleep/state`, `status/sleep/json`): a `status/sleep/#`
+		// subscription would otherwise capture both.
+		assert!(status_setting("bairelay", "cam1", "sleep", "state")
+			.starts_with("bairelay/cam1/status/sleep/"));
+		assert_eq!(
+			status_sleep_verdict("bairelay", "cam1"),
+			"bairelay/cam1/status/sleep_verdict"
 		);
 		// The subscription list must carry the trigger, or the command is dead.
 		assert!(subscribe_topics("bairelay", "cam1").contains(&query_sleep("bairelay", "cam1")));

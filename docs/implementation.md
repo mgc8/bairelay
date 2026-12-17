@@ -79,7 +79,7 @@ Every async `BcCamera` method can hang indefinitely if the camera drops the TCP 
 | Operation         | Deadline |
 |-------------------|----------|
 | Connect           | 100 s (backstop; the discovery retry loop self-terminates in ~80 s) |
-| Keepalive         | 5 s      |
+| Keepalive         | 30 s     |
 | Pollers           | 10 s     |
 | Control commands  | 30 s     |
 | Logout            | 5 s      |
@@ -245,9 +245,9 @@ Without the separate token, per-camera teardown races the event-loop exit and hi
 
 Use `BcCamera::get_linktype()`, **not** `BcCamera::ping()` — matches neolink. Some cameras return `UnintelligibleReply` for link-type queries: treat that as success (camera is alive but doesn't support the query), not failure.
 
-Allow 5 consecutive failures before disconnecting. A single dropped packet shouldn't kill the connection.
+Allow 3 consecutive failures before disconnecting. A single dropped packet shouldn't kill the connection.
 
-Cadence shared between production and tests via `KEEPALIVE_INTERVAL = 5 s` and `KEEPALIVE_MAX_FAILURES = 5` constants in `src/camera.rs`. Two decision-table helpers are exported for testing under a paused virtual clock:
+Cadence shared between production and tests via `KEEPALIVE_INTERVAL = 30 s` and `KEEPALIVE_MAX_FAILURES = 3` constants in `src/camera.rs`. Two decision-table helpers are exported for testing under a paused virtual clock:
 
 - `classify_keepalive_tick(result)` — folds `Ok(Ok)` / `UnintelligibleReply-still-ok` / `Ok(Err)` / `Elapsed` into a `KeepaliveTickOutcome::{Ok, Failed}` binary outcome.
 - `advance_keepalive_counter(state, outcome, max_failures) -> (next_failures, should_break)` — drives the consecutive-failure counter (reset on Ok, saturate at max_failures, signal break at exactly `next == max_failures`).
@@ -293,7 +293,7 @@ Match neolink's wire behaviour exactly:
 - **Siren.** `bc.siren()` takes no arguments. Only fire on `"on"` payload; ignore `"off"`.
 - **Wakeup.** Acquires a wake lock immediately (triggers the camera connection), then waits for the camera to actually connect before starting the countdown. 2-minute connection timeout, respects the cancellation token.
 - **Reply convention.** After every control command, publish `"OK"` or `"FAIL"` (non-retained) to the same control topic. Enables HA automations to confirm command success.
-- **Query responses.** `query/battery` and `query/pir` serialise the full struct to XML via `quick_xml::se::to_writer` and publish to `status/battery` and `status/pir` respectively (non-retained).
+- **Query responses.** `query/battery` and `query/pir` serialise the full struct to XML via `quick_xml::se::to_writer` and publish to `status/battery` and `status/pir` respectively (non-retained). Absent battery tags are omitted from the serialised XML (`skip_serializing_if`), not written as zeros. The extra battery states are `voltage`, `current`, `temperature`, `charge_status`, `low_power`, plus `power_supply_status` (`powerSupplyStatus`), `battery_type` (`batteryType`), `low_battery_threshold` (`lowBatteryThreshold`) and `super_low_power` (`superLowPower`) — the SDK/RCLI fields of 252/253. `query/sleep` publishes its retained verdict on `status/sleep_verdict` (renamed from the colliding `status/sleep`); the probe stays log-only at session teardown.
 
 ---
 

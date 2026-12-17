@@ -83,6 +83,19 @@ pub enum Error {
 	#[error("Camera responded with Err during login")]
 	CameraLoginFail,
 
+	/// Raised when the camera refuses the login because its session is
+	/// occupied by another client (response code 400). Per the reference
+	/// clients (reolink_aio `baichuan.py:1847-1851`, nodelink retry rules)
+	/// a 400 login reply is transient — another client holds the device or
+	/// the prior session hasn't timed out — and the caller should retry,
+	/// not stop forever. 401 (unauthorized) is the terminal credential
+	/// failure (`AuthFailed`).
+	#[error("Camera is busy: login refused with response code {code}")]
+	CameraLoginBusy {
+		/// The response code the camera sent for the refused login
+		code: u16,
+	},
+
 	/// Raised when a connection is dropped.
 	#[error("Dropped connection")]
 	DroppedConnection,
@@ -422,6 +435,10 @@ mod tests {
 		assert_eq!(
 			format!("{}", Error::CameraLoginFail),
 			"Camera responded with Err during login"
+		);
+		assert_eq!(
+			format!("{}", Error::CameraLoginBusy { code: 400 }),
+			"Camera is busy: login refused with response code 400"
 		);
 		assert_eq!(
 			format!("{}", Error::DroppedConnection),

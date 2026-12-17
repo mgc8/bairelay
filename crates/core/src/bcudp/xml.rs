@@ -213,15 +213,33 @@ pub struct D2cCr {
 	pub nc: Option<i64>,
 }
 
-/// Timer provided by D2C_C_R
+/// Timer provided by D2C_C_R — the camera's negotiated timing block
+/// (`<timer><def/><hb/><hbt/></timer>`, SPEC §3.1; nodelink parses it in
+/// `xml.ts:parseD2cCr` and stores it at `BcUdpStream.ts:1636`).
+///
+/// Semantics are spec-inferred: `def` is the default interval, `hb` the
+/// heartbeat interval in milliseconds, `hbt` the heartbeat timeout. The
+/// bridge only consumes `hb` (for the outgoing C2D_HB cadence in
+/// `udpsource.rs`); a zero value means "not negotiated, use the default".
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct Timer {
-	/// Unknown
+	/// Default interval (ms) — documented only by name
 	def: u32,
-	/// Unknown
+	/// Heartbeat interval (ms) — documented only by name
 	hb: u32,
-	/// Unknown
+	/// Heartbeat timeout (ms) — documented only by name
 	hbt: u32,
+}
+
+impl Timer {
+	/// Negotiated heartbeat interval in milliseconds, `None` when the
+	/// camera sent nothing or zero (default cadence applies).
+	pub(crate) fn heartbeat_ms(&self) -> Option<u64> {
+		match self.hb {
+			0 => None,
+			ms => Some(ms as u64),
+		}
+	}
 }
 
 /// C2D_DISC xml
@@ -714,6 +732,25 @@ pub struct R2dDcr {
 	pub sid: u32,
 	/// `0` on success.
 	pub rsp: i32,
+}
+
+#[test]
+fn timer_heartbeat_ms_reads_hb_and_zero_is_default() {
+	// The camera's negotiated <timer><hb> is the heartbeat interval in ms.
+	// The nodelink sample carries 20000; a zero/absent block means the
+	// default cadence applies (None).
+	let t = Timer {
+		def: 3000,
+		hb: 20000,
+		hbt: 60000,
+	};
+	assert_eq!(t.heartbeat_ms(), Some(20_000));
+	let zero = Timer {
+		def: 0,
+		hb: 0,
+		hbt: 0,
+	};
+	assert_eq!(zero.heartbeat_ms(), None);
 }
 
 /// This test was added because of issues with Argus3 during discovery

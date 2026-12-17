@@ -399,14 +399,17 @@ pub async fn dispatch_control(
 				verdict = ?verdict,
 				"Sleep probe on query"
 			);
-			let topic = topics::status_sleep(topic_prefix, camera);
 			let payload = sleep_verdict_payload(verdict);
+			let publisher = StatusPublisher::new(mqtt, topic_prefix, camera);
 			// Retained: the verdict is a state worth re-reading, like every
 			// other `status/*` leaf. Unlike `status/battery` (a raw query
-			// echo), this one describes the camera's radio state.
-			if let Err(e) = mqtt.publish_retained(&topic, payload.as_bytes()).await {
+			// echo), this one describes the camera's radio state. The cache
+			// is updated so a broker reconnect replay restores it, like the
+			// other retained status leaves.
+			if let Err(e) = publisher.publish_sleep_verdict(payload).await {
 				tracing::warn!(camera = %camera, error = %e, "QuerySleep publish failed");
 			}
+			cam.status_cache().set_sleep_verdict(payload);
 			Ok(())
 		}
 		ControlCommand::QuerySettings { family, .. } => {
@@ -1512,11 +1515,10 @@ mod tests {
 		)
 		.await;
 		assert!(
-			mock.published()
-				.iter()
-				.any(|(t, p, retained)| t == "bairelay/cam-qs/status/sleep"
-					&& std::str::from_utf8(p).unwrap_or("") == "awake"
-					&& *retained),
+			mock.published().iter().any(|(t, p, retained)| t
+				== "bairelay/cam-qs/status/sleep_verdict"
+				&& std::str::from_utf8(p).unwrap_or("") == "awake"
+				&& *retained),
 			"an answering camera must publish the retained verdict 'awake'"
 		);
 	}
@@ -1543,11 +1545,10 @@ mod tests {
 			tokio::time::advance(Duration::from_secs(10)).await;
 		});
 		assert!(
-			mock.published()
-				.iter()
-				.any(|(t, p, retained)| t == "bairelay/cam-qsp/status/sleep"
-					&& std::str::from_utf8(p).unwrap_or("") == "sleep"
-					&& *retained),
+			mock.published().iter().any(|(t, p, retained)| t
+				== "bairelay/cam-qsp/status/sleep_verdict"
+				&& std::str::from_utf8(p).unwrap_or("") == "sleep"
+				&& *retained),
 			"a silent camera must publish the retained verdict 'sleep'"
 		);
 	}
