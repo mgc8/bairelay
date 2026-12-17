@@ -117,17 +117,25 @@ fn xml_battery_info_roundtrip_preserves_all_fields() {
 		<batteryPercent>87</batteryPercent>
 		<lowPower>0</lowPower>
 		<batteryVersion>2</batteryVersion>
+		<powerSupplyStatus>normal</powerSupplyStatus>
+		<batteryType>dry</batteryType>
+		<lowBatteryThreshold>20</lowBatteryThreshold>
+		<superLowPower>1</superLowPower>
 		</BatteryInfo>
 		</body>"#
 	);
 	let parsed = assert_xml_roundtrip_via_bcxml(xml);
 	let bi = parsed.battery_info.as_ref().expect("battery_info present");
 	assert_eq!(bi.channel_id, 0);
-	assert_eq!(bi.charge_status, "charging");
-	assert_eq!(bi.adapter_status, "solarPanel");
-	assert_eq!(bi.voltage, 4150);
-	assert_eq!(bi.current, -250);
-	assert_eq!(bi.battery_percent, 87);
+	assert_eq!(bi.charge_status.as_deref(), Some("charging"));
+	assert_eq!(bi.adapter_status.as_deref(), Some("solarPanel"));
+	assert_eq!(bi.voltage, Some(4150));
+	assert_eq!(bi.current, Some(-250));
+	assert_eq!(bi.battery_percent, Some(87));
+	assert_eq!(bi.power_supply_status.as_deref(), Some("normal"));
+	assert_eq!(bi.battery_type.as_deref(), Some("dry"));
+	assert_eq!(bi.low_battery_threshold, Some(20));
+	assert_eq!(bi.super_low_power, Some(1));
 }
 
 #[test]
@@ -144,10 +152,12 @@ fn xml_battery_info_tolerates_missing_optional_fields() {
 	);
 	let parsed = BcXml::try_parse(xml.as_bytes()).expect("parse sparse battery_info");
 	let bi = parsed.battery_info.as_ref().unwrap();
-	assert_eq!(bi.battery_percent, 50);
+	// Sparse reply: only the percent is present, everything
+	// else decodes to `None` -- not an empty string, not a zero.
+	assert_eq!(bi.battery_percent, Some(50));
 	assert_eq!(bi.channel_id, 0);
-	assert_eq!(bi.charge_status, "");
-	assert_eq!(bi.adapter_status, "");
+	assert_eq!(bi.charge_status, None);
+	assert_eq!(bi.adapter_status, None);
 }
 
 #[test]
@@ -717,6 +727,14 @@ fn xml_talk_ability_roundtrip_preserves_all_fields() {
 	let ta = parsed.talk_ability.as_ref().unwrap();
 	assert_eq!(ta.duplex_list.len(), 1);
 	assert_eq!(ta.audio_config_list.len(), 1);
+	// One element inside a repeated tag is still a one-item collection.
+	assert_eq!(ta.duplex_list[0].duplex, vec!["FDX".to_string()]);
+	assert_eq!(
+		ta.audio_stream_mode_list[0].audio_stream_mode,
+		vec!["followVideoStream".to_string()]
+	);
+	assert_eq!(ta.audio_config_list[0].audio_config.len(), 1);
+	assert_eq!(ta.audio_config_list[0].audio_config[0].sample_rate, 16000);
 }
 
 #[test]
@@ -731,6 +749,90 @@ fn xml_talk_ability_empty_lists() {
 	let parsed = BcXml::try_parse(xml.as_bytes()).unwrap();
 	let ta = parsed.talk_ability.as_ref().unwrap();
 	assert!(ta.duplex_list.is_empty());
+}
+
+/// Measured reply from hardware, verbatim: msg id 10, 553 bytes, captured
+/// with `debug = true` / `-vvv`. One `<audioStreamModeList>` carries **two**
+/// `<audioStreamMode>` children — the exact payload the protocol layer used
+/// to throw away with ``Custom("duplicate field `audioStreamMode`")`` while
+/// the wrapper modelled that tag as a single element, which is how a camera
+/// that does have a talk path looked like one that does not.
+#[test]
+fn xml_talk_ability_measured_two_audio_stream_modes() {
+	let xml = indoc!(
+		r#"
+		<?xml version="1.0" encoding="UTF-8" ?>
+		<body>
+		<TalkAbility version="1.1"><duplexList><duplex>FDX</duplex></duplexList><audioStreamModeList><audioStreamMode>followVideoStream</audioStreamMode><audioStreamMode>mixAudioStream</audioStreamMode></audioStreamModeList><audioConfigList><audioConfig><priority>0</priority><audioType>adpcm</audioType><sampleRate>16000</sampleRate><samplePrecision>16</samplePrecision><lengthPerEncoder>1024</lengthPerEncoder><soundTrack>mono</soundTrack></audioConfig></audioConfigList></TalkAbility>
+		</body>"#
+	);
+	let parsed = assert_xml_roundtrip_via_bcxml(xml);
+	let ta = parsed.talk_ability.as_ref().unwrap();
+	assert_eq!(ta.version, "1.1");
+	assert_eq!(ta.duplex_list[0].duplex, vec!["FDX".to_string()]);
+	assert_eq!(
+		ta.audio_stream_mode_list[0].audio_stream_mode,
+		vec![
+			"followVideoStream".to_string(),
+			"mixAudioStream".to_string()
+		]
+	);
+	let configs = &ta.audio_config_list[0].audio_config;
+	assert_eq!(configs.len(), 1);
+	assert_eq!(configs[0].priority, Some(0));
+	assert_eq!(configs[0].audio_type, "adpcm");
+	assert_eq!(configs[0].sample_rate, 16000);
+	assert_eq!(configs[0].sample_precision, 16);
+	assert_eq!(configs[0].length_per_encoder, 1024);
+	assert_eq!(configs[0].sound_track, "mono");
+}
+
+/// Same reasoning for the two other wrappers: nothing in the protocol says
+/// a firmware may not advertise several duplex modes or several codecs in
+/// one list, and each would have failed the whole reply the same way.
+#[test]
+fn xml_talk_ability_multiple_duplex_and_audio_configs() {
+	let xml = indoc!(
+		r#"
+		<?xml version="1.0" encoding="UTF-8" ?>
+		<body>
+		<TalkAbility version="1.1">
+		<duplexList>
+		<duplex>FDX</duplex>
+		<duplex>FBX</duplex>
+		</duplexList>
+		<audioConfigList>
+		<audioConfig>
+		<audioType>adpcm</audioType>
+		<sampleRate>16000</sampleRate>
+		<samplePrecision>16</samplePrecision>
+		<lengthPerEncoder>1024</lengthPerEncoder>
+		<soundTrack>mono</soundTrack>
+		</audioConfig>
+		<audioConfig>
+		<audioType>adpcm</audioType>
+		<sampleRate>8000</sampleRate>
+		<samplePrecision>16</samplePrecision>
+		<lengthPerEncoder>512</lengthPerEncoder>
+		<soundTrack>mono</soundTrack>
+		</audioConfig>
+		</audioConfigList>
+		</TalkAbility>
+		</body>"#
+	);
+	let parsed = assert_xml_roundtrip_via_bcxml(xml);
+	let ta = parsed.talk_ability.as_ref().unwrap();
+	assert_eq!(
+		ta.duplex_list[0].duplex,
+		vec!["FDX".to_string(), "FBX".to_string()]
+	);
+	let configs = &ta.audio_config_list[0].audio_config;
+	assert_eq!(configs.len(), 2);
+	assert_eq!(configs[0].length_per_encoder, 1024);
+	assert_eq!(configs[1].sample_rate, 8000);
+	assert_eq!(configs[1].length_per_encoder, 512);
+	// `<priority>` is optional and absent here: still `None`, not 0.
+	assert_eq!(configs[0].priority, None);
 }
 
 #[test]
@@ -839,7 +941,7 @@ fn xml_battery_list_roundtrip_preserves_all_fields() {
 	let parsed = assert_xml_roundtrip_via_bcxml(xml);
 	let bl = parsed.battery_list.as_ref().unwrap();
 	assert_eq!(bl.battery_info.len(), 1);
-	assert_eq!(bl.battery_info[0].battery_percent, 90);
+	assert_eq!(bl.battery_info[0].battery_percent, Some(90));
 }
 
 #[test]
@@ -1565,6 +1667,7 @@ impl ExtClone for Extension {
 			user_name: self.user_name.clone(),
 			token: self.token.clone(),
 			channel_id: self.channel_id,
+			chn_type: self.chn_type,
 			rf_id: self.rf_id,
 			check_pos: self.check_pos,
 			check_value: self.check_value,
@@ -1581,6 +1684,7 @@ fn xml_extension_roundtrip_with_every_field() {
 		user_name: Some("admin".to_string()),
 		token: Some("system, network".to_string()),
 		channel_id: Some(0),
+		chn_type: Some(0),
 		rf_id: Some(0),
 		check_pos: Some(16),
 		check_value: Some(42),
@@ -1603,6 +1707,7 @@ fn xml_extension_roundtrip_binary_marker_only() {
 		user_name: None,
 		token: None,
 		channel_id: None,
+		chn_type: None,
 		rf_id: None,
 		check_pos: None,
 		check_value: None,
@@ -1834,4 +1939,278 @@ fn xml_ha_cfg_serializes_with_element_names() {
 	assert!(out.contains("<enable>1</enable>"), "{out}");
 	assert!(out.contains("<url>http://192.0.2.10/h</url>"), "{out}");
 	assert!(out.contains("<verify_cert>1</verify_cert>"), "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// Storage / calendar / per-channel version (msgs 102, 142, 318) — fixtures
+// are the app captures, tags and values verbatim.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn xml_hdd_info_list_parses_standalone_capture() {
+	let xml = indoc!(
+		r#"
+		<?xml version="1.0" encoding="UTF-8" ?>
+		<body>
+		<HddInfoList version="1.1">
+		<HddInfo>
+		<number>0</number>
+		<capacity>238</capacity>
+		<capacityM>271</capacityM>
+		<format>1</format>
+		<mount>1</mount>
+		<remainSize>1</remainSize>
+		<remainSizeM>0</remainSizeM>
+		</HddInfo>
+		</HddInfoList>
+		</body>"#
+	);
+	let parsed = assert_xml_roundtrip_via_bcxml(xml);
+	let list = parsed.hdd_info_list.expect("hdd_info_list present");
+	assert_eq!(list.version, "1.1");
+	assert_eq!(list.volumes.len(), 1);
+	let v = &list.volumes[0];
+	assert_eq!(v.number, Some(0));
+	assert_eq!(v.capacity, Some(238));
+	assert_eq!(v.capacity_m, Some(271));
+	assert_eq!(v.capacity_mb(), Some(238 * 1024 + 271));
+	assert_eq!(v.remain_mb(), Some(1024));
+	assert_eq!(v.capacity_v2, None);
+}
+
+#[test]
+fn xml_hdd_info_list_parses_hub_capture_with_v2_sizes() {
+	let xml = indoc!(
+		r#"
+		<?xml version="1.0" encoding="UTF-8" ?>
+		<body>
+		<HddInfoList version="1.1">
+		<HddInfo>
+		<number>17</number>
+		<capacity>58</capacity>
+		<capacityM>239</capacityM>
+		<format>1</format>
+		<mount>1</mount>
+		<remainSize>2</remainSize>
+		<remainSizeM>662</remainSizeM>
+		<capacityV2>62528618496</capacityV2>
+		<remainSizeV2>2841772032</remainSizeV2>
+		<type>1</type>
+		<index>1</index>
+		</HddInfo>
+		</HddInfoList>
+		</body>"#
+	);
+	let parsed = assert_xml_roundtrip_via_bcxml(xml);
+	let list = parsed.hdd_info_list.expect("hdd_info_list present");
+	let v = &list.volumes[0];
+	assert_eq!(v.number, Some(17));
+	assert_eq!(v.capacity_v2, Some(62_528_618_496));
+	assert_eq!(v.remain_size_v2, Some(2_841_772_032));
+	assert_eq!(v.storage_type, Some(1));
+	assert_eq!(v.index, Some(1));
+	// The byte count is authoritative over the split pair.
+	assert_eq!(v.capacity_mb(), Some(59_631));
+	assert_eq!(v.remain_mb(), Some(2710));
+}
+
+#[test]
+fn xml_hdd_info_list_empty_list_parses_as_empty_not_missing() {
+	let xml = indoc!(
+		r#"
+		<?xml version="1.0" encoding="UTF-8" ?>
+		<body>
+		<HddInfoList version="1.1">
+		</HddInfoList>
+		</body>"#
+	);
+	let parsed = BcXml::try_parse(xml.as_bytes()).expect("parse empty HddInfoList");
+	let list = parsed.hdd_info_list.expect("carrier present");
+	assert!(list.volumes.is_empty());
+}
+
+#[test]
+fn xml_day_records_request_roundtrips_capture() {
+	let xml = indoc!(
+		r#"
+		<?xml version="1.0" encoding="UTF-8" ?>
+		<body>
+		<DayRecords version="1.1">
+		<startTime><year>2026</year><month>9</month><day>1</day><hour>0</hour><minute>0</minute><second>0</second></startTime>
+		<endTime><year>2026</year><month>9</month><day>30</day><hour>23</hour><minute>59</minute><second>59</second></endTime>
+		<DayRecordList>
+		<DayRecord>
+		<index>0</index>
+		<channelId>0</channelId>
+		<uid>9527000STANDALON</uid>
+		</DayRecord>
+		</DayRecordList>
+		</DayRecords>
+		</body>"#
+	);
+	let parsed = assert_xml_roundtrip_via_bcxml(xml);
+	let dr = parsed.day_records.as_ref().expect("day_records present");
+	assert_eq!(dr.version, "1.1");
+	let start = dr.start_time.as_ref().expect("startTime");
+	assert_eq!(start.year, Some(2026));
+	assert_eq!(start.month, Some(9));
+	assert_eq!(start.day, Some(1));
+	assert_eq!(start.hour, Some(0));
+	assert_eq!(start.second, Some(0));
+	assert_eq!(dr.end_time.as_ref().expect("endTime").day, Some(30));
+	assert_eq!(dr.list.records.len(), 1);
+	let rec = &dr.list.records[0];
+	assert_eq!(rec.index, Some(0));
+	assert_eq!(rec.channel_id, Some(0));
+	assert_eq!(rec.uid.as_deref(), Some("9527000STANDALON"));
+	assert!(rec.day_types.is_none(), "a request carries no dayTypeList");
+}
+
+#[test]
+fn xml_day_records_batch_reply_pairs_entries() {
+	let xml = indoc!(
+		r#"
+		<?xml version="1.0" encoding="UTF-8" ?>
+		<body>
+		<DayRecords version="1.1">
+		<DayRecordList>
+		<DayRecord>
+		<index>0</index>
+		<channelId>0</channelId>
+		<dayTypeList>
+		<dayType><index>0</index><type>normal</type></dayType>
+		<dayType><index>12</index><type>normal</type></dayType>
+		</dayTypeList>
+		</DayRecord>
+		<DayRecord>
+		<index>1</index>
+		<channelId>1</channelId>
+		<dayTypeList />
+		</DayRecord>
+		</DayRecordList>
+		</DayRecords>
+		</body>"#
+	);
+	let parsed = assert_xml_roundtrip_via_bcxml(xml);
+	let dr = parsed.day_records.as_ref().expect("day_records present");
+	assert_eq!(dr.list.records.len(), 2);
+	let days = dr.list.records[0]
+		.day_types
+		.as_ref()
+		.expect("first has a list")
+		.days
+		.as_slice();
+	assert_eq!(days.len(), 2);
+	// Zero-based on the wire; the raw field keeps the capture's meaning.
+	assert_eq!(days[0].index, Some(0));
+	assert_eq!(days[1].index, Some(12));
+	assert_eq!(days[0].day_type.as_deref(), Some("normal"));
+	// `<dayTypeList />` is a present empty list — "no footage this month",
+	// not "no list".
+	let second = dr.list.records[1]
+		.day_types
+		.as_ref()
+		.expect("empty month still carries the list");
+	assert!(second.days.is_empty());
+}
+
+#[test]
+fn xml_day_records_serializes_request_element_names() {
+	let body = BcXml {
+		day_records: Some(DayRecords {
+			version: "1.1".into(),
+			start_time: Some(BcDateTime {
+				year: Some(2026),
+				month: Some(9),
+				day: Some(1),
+				hour: Some(0),
+				minute: Some(0),
+				second: Some(0),
+			}),
+			end_time: Some(BcDateTime {
+				year: Some(2026),
+				month: Some(9),
+				day: Some(30),
+				hour: Some(23),
+				minute: Some(59),
+				second: Some(59),
+			}),
+			list: DayRecordList {
+				records: vec![DayRecord {
+					index: Some(0),
+					channel_id: Some(0),
+					uid: Some("9527000STANDALON".into()),
+					day_types: None,
+				}],
+			},
+		}),
+		..Default::default()
+	};
+	let out = String::from_utf8(body.serialize(vec![]).unwrap()).unwrap();
+	assert!(out.contains("<DayRecords version=\"1.1\">"), "{out}");
+	assert!(out.contains("<startTime>"), "{out}");
+	assert!(out.contains("<year>2026</year>"), "{out}");
+	assert!(out.contains("<DayRecordList>"), "{out}");
+	assert!(out.contains("<uid>9527000STANDALON</uid>"), "{out}");
+	// A request must not carry a dayTypeList.
+	assert!(!out.contains("dayTypeList"), "{out}");
+}
+
+#[test]
+fn xml_version_info_parses_channel_318_capture() {
+	let xml = indoc!(
+		r#"
+		<?xml version="1.0" encoding="UTF-8" ?>
+		<body>
+		<VersionInfo version="1.1">
+		<channelId>0</channelId>
+		<name>Camera 0</name>
+		<type>Argus 3E</type>
+		<serialNumber>000000000000000</serialNumber>
+		<buildDay>build 24060675</buildDay>
+		<hardwareVersion>BIPC_NT1BNO23MPW3C10H</hardwareVersion>
+		<cfgVersion>v3.0.0.0</cfgVersion>
+		<firmwareVersion>v3.0.0.3623_24060675</firmwareVersion>
+		<detail>BIPC_NT1BNO23MPW3C10HS26E0WB110</detail>
+		<IEClient>IEClient</IEClient>
+		<cc3200Version>0528_513_5268</cc3200Version>
+		<spVersion></spVersion>
+		<pakSuffix>pak</pakSuffix>
+		<helpVersion>blackPointsLevel=0</helpVersion>
+		</VersionInfo>
+		</body>"#
+	);
+	let parsed = assert_xml_roundtrip_via_bcxml(xml);
+	let vi = parsed.version_info.as_ref().expect("version_info present");
+	assert_eq!(vi.version, "1.1");
+	assert_eq!(vi.channel_id, Some(0));
+	assert_eq!(vi.name, "Camera 0");
+	assert_eq!(vi.model.as_deref(), Some("Argus 3E"));
+	assert_eq!(vi.cc3200_version.as_deref(), Some("0528_513_5268"));
+	// The empty <spVersion></spVersion> parses as present-and-empty.
+	assert_eq!(vi.sp_version.as_deref(), Some(""));
+	assert_eq!(vi.pak_suffix.as_deref(), Some("pak"));
+	assert_eq!(vi.help_version.as_deref(), Some("blackPointsLevel=0"));
+}
+
+#[test]
+fn xml_version_info_318_extension_roundtrips_channel_and_type() {
+	// The captured 318 request is an Extension, not a body.
+	let ext = Extension {
+		version: "1.1".to_string(),
+		channel_id: Some(0),
+		chn_type: Some(0),
+		..Default::default()
+	};
+	let bytes = ext.serialize(vec![]).unwrap();
+	let text = String::from_utf8(bytes.clone()).unwrap();
+	assert!(text.contains("<channelId>0</channelId>"), "{text}");
+	assert!(text.contains("<chnType>0</chnType>"), "{text}");
+	let reparsed = Extension::try_parse(&bytes).expect("extension re-parses");
+	assert_eq!(reparsed, ext);
+	// And a default Extension stays off the wire entirely.
+	let plain = Extension::default();
+	let plain = String::from_utf8(plain.serialize(vec![]).unwrap()).unwrap();
+	assert!(!plain.contains("chnType"), "{plain}");
+	assert!(!plain.contains("channelId"), "{plain}");
 }

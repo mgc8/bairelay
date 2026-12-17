@@ -53,6 +53,9 @@ pub enum WakeSource {
 #[derive(Debug, Default)]
 pub struct StatusCache {
 	battery_level: RwLock<Option<u8>>,
+	/// Sleep-probe verdict last published (`awake`/`sleep`/`uncertain`), for
+	/// broker-reconnect replay.
+	sleep_verdict: RwLock<Option<String>>,
 	motion: RwLock<Option<bool>>,
 	floodlight: RwLock<Option<bool>>,
 	floodlight_tasks: RwLock<Option<bool>>,
@@ -72,6 +75,16 @@ pub struct StatusCache {
 }
 
 impl StatusCache {
+	pub fn set_sleep_verdict(&self, verdict: &str) {
+		*self.sleep_verdict.write_recover() = Some(verdict.to_string());
+	}
+	pub fn sleep_verdict(&self) -> Option<String> {
+		self.sleep_verdict.read_recover().clone()
+	}
+	pub fn clear_sleep_verdict(&self) {
+		*self.sleep_verdict.write_recover() = None;
+	}
+
 	pub fn set_battery_level(&self, level: u8) {
 		*self.battery_level.write_recover() = Some(level);
 	}
@@ -250,6 +263,7 @@ mod tests {
 	fn round_trips_each_field() {
 		let c = StatusCache::default();
 		c.set_battery_level(72);
+		c.set_sleep_verdict("awake");
 		c.set_motion(true);
 		c.set_floodlight(false);
 		c.set_floodlight_tasks(true);
@@ -257,6 +271,7 @@ mod tests {
 		c.set_ir(IrMode::Auto);
 		c.set_led(true);
 		assert_eq!(c.battery_level(), Some(72));
+		assert_eq!(c.sleep_verdict().as_deref(), Some("awake"));
 		assert_eq!(c.motion(), Some(true));
 		assert_eq!(c.floodlight(), Some(false));
 		assert_eq!(c.floodlight_tasks(), Some(true));

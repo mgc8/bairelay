@@ -1,0 +1,9 @@
+# Source files are LF. The audit found `bc_protocol/battery.rs` converted
+# wholesale to CRLF with a doubled `\r\r\n` (261 lines) by a local editor,
+# which broke rustfmt and inflated the diff — this guard keeps it LF.
+*.rs        text eol=lf
+*.toml      text eol=lf
+*.md        text eol=lf
+*.yaml      text eol=lf
+*.yml       text eol=lf
+*.sh        text eol=lf

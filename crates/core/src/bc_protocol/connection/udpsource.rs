@@ -69,7 +69,16 @@ impl UdpSource {
 		// Ensure that the discovery keep alive are all stopped here
 		// We now handle all coms in UdpSource
 		discovery.socket.set_broadcast(false)?;
-		Self::new_from_socket(
+		// The camera's negotiated `<timer><hb>` (ms) sets the outgoing C2D_HB
+		// cadence. The nodelink sample carries 20000; absent/zero falls back
+		// to the 1 s default cadence (BcUdpStream.ts:1769-1778).
+		let hb_interval = discovery
+			.timer
+			.as_ref()
+			.and_then(Timer::heartbeat_ms)
+			.map(Duration::from_millis)
+			.filter(|d| *d >= Duration::from_secs(1));
+		Self::new_from_socket_with_hb(
 			discovery.socket,
 			discovery.addr,
 			discovery.client_id,
@@ -77,6 +86,7 @@ impl UdpSource {
 			username,
 			password,
 			debug,
+			hb_interval,
 		)
 		.await
 	}
@@ -90,8 +100,32 @@ impl UdpSource {
 		password: Option<U>,
 		debug: bool,
 	) -> Result<Self> {
+		Self::new_from_socket_with_hb(
+			stream, addr, client_id, camera_id, username, password, debug, None,
+		)
+		.await
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn new_from_socket_with_hb<T: Into<String>, U: Into<String>>(
+		stream: Arc<UdpSocket>,
+		addr: SocketAddr,
+		client_id: i32,
+		camera_id: i32,
+		username: T,
+		password: Option<U>,
+		debug: bool,
+		hb_interval: Option<Duration>,
+	) -> Result<Self> {
 		let bcudp_source = BcUdpSource::new_from_socket(stream, addr).await?;
-		let payload_source = bcudp_source.into_payload_source(client_id, camera_id).await;
+		let payload_source = match hb_interval {
+			Some(hb) => {
+				bcudp_source
+					.into_payload_source_with_hb(client_id, camera_id, Some(hb))
+					.await
+			}
+			None => bcudp_source.into_payload_source(client_id, camera_id).await,
+		};
 		let async_read = payload_source.into_async_read().compat();
 		let codex = if debug {
 			BcCodex::new_with_debug(Credentials::new(username, password))
@@ -177,6 +211,15 @@ impl BcUdpSource {
 		camera_id: i32,
 	) -> UdpPayloadSource {
 		UdpPayloadSource::new(self, client_id, camera_id).await
+	}
+
+	pub(crate) async fn into_payload_source_with_hb(
+		self,
+		client_id: i32,
+		camera_id: i32,
+		hb_interval: Option<Duration>,
+	) -> UdpPayloadSource {
+		UdpPayloadSource::new_with_hb(self, client_id, camera_id, hb_interval).await
 	}
 }
 
@@ -372,7 +415,7 @@ impl UdpFlowState {
 
 	/// Camera→App: fold an inbound [`UdpData`] into the recv reorder
 	/// buffer. Returns `true` when the packet was inserted and the
-	/// caller should refresh the outgoing ack via [`build_send_ack`];
+	/// caller should refresh the outgoing ack via [`Self::build_send_ack`];
 	/// `false` when the packet was rejected (mismatched connection_id,
 	/// duplicate / already-consumed, REORDER_CAP overflow, or the
 	/// `u32::MAX` corner that would underflow ack-range arithmetic).
@@ -553,6 +596,7 @@ impl UdpPayloadInner {
 		thread_sink: ReceiverStream<Vec<u8>>,
 		client_id: i32,
 		camera_id: i32,
+		hb_interval: Option<Duration>,
 	) -> Self {
 		let mut set = JoinSet::new();
 		let camera_addr = inner.addr;
@@ -666,7 +710,9 @@ impl UdpPayloadInner {
 		let thread_client_id = client_id;
 		let thread_camera_id = camera_id;
 		let thread_sender = socket_in_tx.clone();
-		let mut thread_interval = interval(Duration::from_secs(1));
+		// Negotiated `<timer><hb>` cadence when the discovery handshake
+		// carried one, else the 1 s nodelink cadence.
+		let mut thread_interval = interval(hb_interval.unwrap_or(Duration::from_secs(1)));
 		let thread_cancel = cancel.clone();
 		set.spawn(async move {
 			tokio::select! {
@@ -747,6 +793,20 @@ impl UdpPayloadInner {
 							if did != self.flow.camera_id {
 								log::info!("Camera sent different device ID in HB");
 							}
+							// Consensus ack (nodelink BcUdpStream.ts:2121-2139): when the
+							// ids match, answer the camera heartbeat probe with a
+							// C2D_HB heartbeat. A camera-initiated D2C_HB is a probe the
+							// reference client acknowledges, not a mere log line.
+							if cid == self.flow.client_id && did == self.flow.camera_id {
+								let reply = BcUdp::Discovery(UdpDiscovery {
+									tid: 0,
+									payload: UdpXml::C2dHb(C2dHb {
+										cid: self.flow.client_id,
+										did: self.flow.camera_id,
+									}),
+								});
+								self.socket_in.feed(reply).await?;
+							}
 						},
 						BcUdp::Discovery(_disc) => {},
 						BcUdp::Ack(ack) => {
@@ -798,6 +858,15 @@ impl Drop for UdpPayloadInner {
 }
 impl UdpPayloadSource {
 	async fn new(inner: BcUdpSource, client_id: i32, camera_id: i32) -> Self {
+		Self::new_with_hb(inner, client_id, camera_id, None).await
+	}
+
+	async fn new_with_hb(
+		inner: BcUdpSource,
+		client_id: i32,
+		camera_id: i32,
+		hb_interval: Option<Duration>,
+	) -> Self {
 		let (inner_sink, thread_sink) = channel(100);
 		let (thread_stream, inner_stream) = channel(100);
 
@@ -807,6 +876,7 @@ impl UdpPayloadSource {
 			ReceiverStream::new(thread_sink),
 			client_id,
 			camera_id,
+			hb_interval,
 		);
 		let cancel_token = tokio_util::sync::CancellationToken::new();
 
@@ -1246,6 +1316,80 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn udp_source_replies_to_camera_d2c_hb_with_c2d_hb() {
+		// A camera emits D2C_HB {cid,did}; nodelink answers with a C2D_HB
+		// heartbeat (BcUdpStream.ts:2121-2139). Script within 1 s: camera
+		// sends a D2C_HB matching the ids and waits for a C2dHb packet back.
+		use tokio::sync::mpsc;
+		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let server_addr = server.local_addr().unwrap();
+		let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+		let client_id = 100i32;
+		let camera_id = 200i32;
+		let (hb_tx, mut hb_rx) = mpsc::channel::<u8>(4);
+		let camera = tokio::spawn(async move {
+			let mut buf = [0u8; 2048];
+			let mut codec = BcUdpCodex::new();
+			// first let it see the outgoing C2D_HB
+			let _ =
+				tokio::time::timeout(Duration::from_millis(1500), server.recv_from(&mut buf)).await;
+			// then send the camera heartbeat probe
+			let mut out = BytesMut::new();
+			codec
+				.encode(
+					BcUdp::Discovery(UdpDiscovery {
+						tid: 1,
+						payload: UdpXml::D2cHb(D2cHb {
+							cid: client_id,
+							did: camera_id,
+						}),
+					}),
+					&mut out,
+				)
+				.unwrap();
+			let _ = server.send_to(&out, server_addr).await;
+			let mut got_c2d_hb = false;
+			for _ in 0..8 {
+				let mut b = [0u8; 2048];
+				let _ = tokio::time::timeout(Duration::from_millis(500), server.recv_from(&mut b))
+					.await;
+				let mut bm = BytesMut::from(&b[..]);
+				if let Ok(Some(pkt)) = codec.decode(&mut bm) {
+					if matches!(
+						pkt,
+						BcUdp::Discovery(UdpDiscovery {
+							payload: UdpXml::C2dHb(_),
+							..
+						})
+					) {
+						got_c2d_hb = true;
+						break;
+					}
+				}
+			}
+			let _ = hb_tx.try_send(if got_c2d_hb { 1 } else { 0 });
+		});
+		let _source = UdpPayloadSource::new(
+			BcUdpSource::new_from_socket(client_sock.clone(), server_addr)
+				.await
+				.unwrap(),
+			client_id,
+			camera_id,
+		)
+		.await;
+		let got = tokio::time::timeout(Duration::from_millis(4_000), hb_rx.recv())
+			.await
+			.ok()
+			.flatten();
+		camera.abort();
+		assert_eq!(
+			got,
+			Some(1),
+			"camera D2C_HB must be acknowledged with a C2D_HB"
+		);
+	}
+
+	#[tokio::test]
 	async fn udp_source_new_from_socket_constructs_ok() {
 		// Exercise the public UdpSource::new_from_socket wrapper; this
 		// chains BcUdpSource -> UdpPayloadSource -> Framed<_, BcCodex>.
@@ -1306,6 +1450,7 @@ mod tests {
 			camera_id: 22,
 			nc: None,
 			pl: None,
+			timer: None,
 		};
 		let _src = tokio::time::timeout(
 			T,

@@ -9,11 +9,14 @@ pub async fn run(cam: &dyn CameraDriver) -> Result<Outcome> {
 	// samples). Clamp percent to 100 — some Argus firmwares briefly
 	// report 101 on warm boot. We surface mV as the integer the wire
 	// uses, not as a converted float — see Outcome::Battery doc.
+	// Absent tags stay absent: the outcome carries `Option` per field
+	// and the formatters print "?" (or omit the key) instead of
+	// inventing a zero.
 	Ok(Outcome::Battery {
-		percent: info.battery_percent.min(100),
-		voltage_mv: info.voltage.max(0) as u32,
+		percent: info.battery_percent.map(|p| p.min(100)),
+		voltage_mv: info.voltage.filter(|v| *v >= 0).map(|v| v as u32),
 		charge_status: info.charge_status,
-		low_power: info.low_power != 0,
+		low_power: info.low_power.map(|f| f != 0),
 	})
 }
 
@@ -28,10 +31,10 @@ mod tests {
 		let fake = FakeCameraBuilder::new()
 			.with_battery_info(|| {
 				Ok(BatteryInfo {
-					battery_percent: 87,
-					voltage: 3942,
-					charge_status: "charging".into(),
-					low_power: 0,
+					battery_percent: Some(87),
+					voltage: Some(3942),
+					charge_status: Some("charging".into()),
+					low_power: Some(0),
 					..Default::default()
 				})
 			})
@@ -40,10 +43,10 @@ mod tests {
 		assert_eq!(
 			outcome,
 			Outcome::Battery {
-				percent: 87,
-				voltage_mv: 3942,
-				charge_status: "charging".into(),
-				low_power: false,
+				percent: Some(87),
+				voltage_mv: Some(3942),
+				charge_status: Some("charging".into()),
+				low_power: Some(false),
 			}
 		);
 	}
@@ -53,10 +56,10 @@ mod tests {
 		let fake = FakeCameraBuilder::new()
 			.with_battery_info(|| {
 				Ok(BatteryInfo {
-					battery_percent: 101,
-					voltage: 4200,
-					charge_status: "none".into(),
-					low_power: 1,
+					battery_percent: Some(101),
+					voltage: Some(4200),
+					charge_status: Some("none".into()),
+					low_power: Some(1),
 					..Default::default()
 				})
 			})
@@ -68,8 +71,8 @@ mod tests {
 		else {
 			panic!("wrong variant");
 		};
-		assert_eq!(percent, 100);
-		assert!(low_power);
+		assert_eq!(percent, Some(100));
+		assert_eq!(low_power, Some(true));
 	}
 
 	#[tokio::test]

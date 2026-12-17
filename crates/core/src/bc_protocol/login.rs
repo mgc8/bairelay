@@ -48,6 +48,23 @@ pub enum MaxEncryption {
 	Aes,
 }
 
+/// Map a non-200 login response code to the typed login error.
+///
+/// Evidence: reolink_aio (`baichuan.py:1847-1851`) treats 401 as
+/// `CredentialsInvalidError`, and its retry rule (`:409`) retries any
+/// other response code except 400? It retries 400 (`rspCode != 400`
+/// is the stop condition). nodelink retries 400-empty-body logins too.
+/// `401` is therefore the terminal credential failure (`AuthFailed`),
+/// `400` is the transient "device occupied / prior session alive"
+/// (`CameraLoginBusy { code }`), everything else stays `CameraLoginFail`.
+fn login_status_error(code: u16) -> Error {
+	match code {
+		401 => Error::AuthFailed,
+		400 => Error::CameraLoginBusy { code },
+		_ => Error::CameraLoginFail,
+	}
+}
+
 impl BcCamera {
 	/// Login to the camera.
 	///
@@ -317,7 +334,7 @@ impl BcCamera {
 						);
 					}
 					log::warn!("login reject reply body: {:?}", modern_reply.body);
-					return Err(Error::CameraLoginFail);
+					return Err(login_status_error(modern_reply.meta.response_code));
 				}
 
 				match modern_reply.body {
@@ -486,7 +503,7 @@ impl BcCamera {
 		);
 		if reply.meta.response_code != 200 {
 			log::warn!("sigV3 login reject body: {:?}", reply.body);
-			return Err(Error::CameraLoginFail);
+			return Err(login_status_error(reply.meta.response_code));
 		}
 		match reply.body {
 			BcBody::ModernMsg(ModernMsg {
@@ -648,7 +665,7 @@ impl BcCamera {
 				"login rejected: camera replied response_code={} to the authLogin login",
 				final_reply.meta.response_code
 			);
-			return Err(Error::CameraLoginFail);
+			return Err(login_status_error(final_reply.meta.response_code));
 		}
 		match final_reply.body {
 			BcBody::ModernMsg(ModernMsg {
@@ -819,7 +836,27 @@ mod tests {
 			.login_with_maxenc(MaxEncryption::None)
 			.await
 			.expect_err("err");
-		assert!(matches!(err, Error::CameraLoginFail));
+		assert!(matches!(err, Error::AuthFailed));
+	}
+
+	#[tokio::test]
+	async fn login_modern_reply_400_returns_busy_not_terminal_auth() {
+		// 400 = device occupied / prior session alive: transient, retried by
+		// the bridge, not a terminal credential verdict.
+		use crate::bc_protocol::connection::mock::reply_err_code;
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_LOGIN)
+			.reply_with(|req| reply_200_xml(req, encryption_reply("abc123")))
+			.expect_msg(MSG_ID_LOGIN)
+			.reply_with(|req| reply_err_code(req, 400))
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		let err = cam
+			.login_with_maxenc(MaxEncryption::None)
+			.await
+			.expect_err("err");
+		assert!(matches!(err, Error::CameraLoginBusy { code: 400 }));
 	}
 
 	#[tokio::test]

@@ -250,10 +250,17 @@ pub(crate) struct AlarmReport {
 /// Publish a doorbell press, unless another source (the session, the
 /// webhook or a forwarded alarm) published one within
 /// [`crate::status_cache::DOORBELL_PRESS_DEDUPE_WINDOW`].
+///
+/// The camera's wake handle, when the caller holds one: a published press is a
+/// wake of the sleeping camera, so the one chance to read its battery without
+/// paying for a wake. The burst is offered **after** the `press` is published -
+/// never before: the operator's automation must receive the press before the
+/// noise of the read ([`crate::burst`]).
 pub(crate) async fn report_doorbell_press(
 	camera_name: &str,
 	publisher: &StatusPublisher<'_>,
 	status_cache: &StatusCache,
+	wake: Option<&std::sync::Arc<crate::camera::CameraHandle>>,
 ) {
 	if !status_cache.claim_doorbell_press(tokio::time::Instant::now()) {
 		tracing::debug!(camera = %camera_name, "Doorbell press already reported");
@@ -262,6 +269,9 @@ pub(crate) async fn report_doorbell_press(
 	tracing::info!(camera = %camera_name, "Doorbell pressed");
 	if let Err(e) = publisher.publish_doorbell_press().await {
 		tracing::warn!(camera = %camera_name, error = %e, "publish_doorbell_press failed");
+	}
+	if let Some(handle) = wake {
+		crate::burst::trigger(std::sync::Arc::clone(handle), crate::burst::Wake::Press);
 	}
 }
 
@@ -283,6 +293,7 @@ pub(crate) async fn report_alarm_update(
 	ai_caps: CameraCapabilitiesView,
 	report: &mut AlarmReport,
 	update: &AlarmUpdate,
+	wake: Option<&std::sync::Arc<crate::camera::CameraHandle>>,
 ) {
 	match update.motion {
 		MotionStatus::Start(_) => {
@@ -294,6 +305,11 @@ pub(crate) async fn report_alarm_update(
 				true,
 			)
 			.await;
+			// Motion has been published: that is a wake, so a read window opens.
+			// After the publication, as with the press.
+			if let Some(handle) = wake {
+				crate::burst::trigger(std::sync::Arc::clone(handle), crate::burst::Wake::Motion);
+			}
 		}
 		MotionStatus::Stop(_) => {
 			report_motion(
@@ -322,8 +338,36 @@ pub(crate) async fn report_alarm_update(
 			*last = Some(objects);
 		}
 	}
+	// One line per alarm push. It was the absence of this very line that let a
+	// press published at 13:13 be judged, blind, a false positive: without the
+	// raw push there is no way to know what the camera actually said. The
+	// format fits on one line and keeps the three pieces that decide
+	// everything: the motion state, the raw visitor state, and what the rising
+	// edge made of them.
+	let motion_state = match update.motion {
+		MotionStatus::Start(_) => "on",
+		MotionStatus::Stop(_) => "off",
+		MotionStatus::NoChange(_) => "—",
+	};
+	let visitor_state = match update.visitor {
+		Some(true) => "1",
+		Some(false) => "0",
+		None => "?",
+	};
+	let object_state = match update.objects {
+		Some(o) => format!("{o:?}"),
+		None => "—".to_owned(),
+	};
+	tracing::debug!(
+		camera = %camera_name,
+		motion = motion_state,
+		visitor = visitor_state,
+		objects = %object_state,
+		doorbell = update.doorbell_press,
+		"Alarm push"
+	);
 	if update.doorbell_press {
-		report_doorbell_press(camera_name, publisher, status_cache).await;
+		report_doorbell_press(camera_name, publisher, status_cache, wake).await;
 	}
 }
 
@@ -339,6 +383,11 @@ pub async fn motion_listener(
 	status_cache: Arc<StatusCache>,
 	caps: CameraCapabilities,
 	held_press_window: Option<Duration>,
+	// The camera's handle, when the caller has one: a spontaneous wake heard on
+	// the session alarm (motion, press) must be able to offer the read burst.
+	// `None` in tests that have no complete camera - the burst is then simply
+	// absent.
+	wake: Option<Arc<crate::camera::CameraHandle>>,
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
 	// Sustained network flap with N cameras × M retries/min produces a
@@ -430,6 +479,7 @@ pub async fn motion_listener(
 						ai_caps,
 						&mut report,
 						&update,
+						wake.as_ref(),
 					)
 					.await;
 					wake_hold.apply(&update);
@@ -447,6 +497,107 @@ pub async fn motion_listener(
 }
 
 // ── Battery Poller ───────────────────────────────────────────────────
+
+/// How long the "no battery" verdict holds before the poller is allowed
+/// to probe again.
+///
+/// The verdict used to be permanent for the process lifetime, which
+/// meant a camera that happened to be mid-flap when the streak tripped
+/// stayed silenced until the bridge restarted. 24 h is long enough
+/// that a mains-powered camera is re-probed at most once a day, short
+/// enough that a battery that came back (firmware update, hardware
+/// swap) is picked up without touching the bridge.
+pub(crate) const BATTERY_UNSUPPORTED_REARM: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The "no battery" verdict, with a built-in expiry.
+///
+/// Latches on `BATTERY_MAX_UNSUPPORTED` consecutive refusals and clears
+/// itself once `ttl` has elapsed, so a later session may probe again.
+/// The anti-spam property of the original latch is kept: while latched,
+/// `spawn_session_tasks` skips the poller entirely — a mains camera is
+/// still re-asked at most once per `ttl`, not on every wake.
+#[derive(Debug)]
+pub(crate) struct BatteryLatch {
+	latched: AtomicBool,
+	/// When the verdict was latched; `None` when not latched.
+	since: std::sync::Mutex<Option<std::time::Instant>>,
+	ttl: Duration,
+}
+
+impl Default for BatteryLatch {
+	fn default() -> Self {
+		Self::with_ttl(BATTERY_UNSUPPORTED_REARM)
+	}
+}
+
+impl BatteryLatch {
+	/// A latch that re-arms after `ttl`. Production uses
+	/// [`BATTERY_UNSUPPORTED_REARM`]; tests inject a short one.
+	pub(crate) fn with_ttl(ttl: Duration) -> Self {
+		Self {
+			latched: AtomicBool::new(false),
+			since: std::sync::Mutex::new(None),
+			ttl,
+		}
+	}
+
+	/// Record the give-up verdict.
+	pub(crate) fn latch(&self) {
+		*self.since.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
+		self.latched.store(true, Ordering::Release);
+	}
+
+	/// Is the verdict currently active? An expired verdict re-arms
+	/// itself (and reports not-latched) so the next session probes
+	/// again.
+	pub(crate) fn is_latched(&self) -> bool {
+		if !self.latched.load(Ordering::Acquire) {
+			return false;
+		}
+		let expired = self
+			.since
+			.lock()
+			.unwrap_or_else(|p| p.into_inner())
+			.is_none_or(|t| t.elapsed() >= self.ttl);
+		if expired {
+			self.clear();
+			return false;
+		}
+		true
+	}
+
+	/// Clear the verdict (re-arm) unconditionally.
+	pub(crate) fn clear(&self) {
+		*self.since.lock().unwrap_or_else(|p| p.into_inner()) = None;
+		self.latched.store(false, Ordering::Release);
+	}
+}
+
+/// A failed battery poll becomes visible at most once per this window,
+/// per session: warn on the first failure, then at most one warn every
+/// 5 minutes while the failure persists.
+const BATTERY_POLL_FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// Throttled failure log for the battery poller: the first failure of
+/// a session logs at once, subsequent ones at most every
+/// [`BATTERY_POLL_FAILURE_LOG_INTERVAL`].
+fn log_throttled_battery_failure(
+	last_log: &mut Option<std::time::Instant>,
+	camera: &str,
+	error: Option<&str>,
+	timeout: bool,
+) {
+	let due = last_log.is_none_or(|t| t.elapsed() >= BATTERY_POLL_FAILURE_LOG_INTERVAL);
+	if !due {
+		return;
+	}
+	*last_log = Some(std::time::Instant::now());
+	if timeout {
+		tracing::warn!(camera = %camera, "Battery poll timed out");
+	} else if let Some(e) = error {
+		tracing::warn!(camera = %camera, error = %e, "Battery poll failed");
+	}
+}
 
 /// Consecutive "camera refused the battery command" replies before the
 /// poller concludes the camera has no battery and stops asking.
@@ -513,14 +664,154 @@ pub(crate) fn advance_battery_counter(
 	}
 }
 
+// ── Sleep probe (frame 253, hysteresis) ─────────────────────────────
+
+/// Timeout of the sleep-probe `battery_info()` request: nodelink's value
+/// (SPEC.md §4.4 / NL `ReolinkBaichuanApi.ts:12080-12095`). A camera
+/// that answers slowly is still awake — the point of the probe is to tell
+/// *no answer at all* (radio down, deep sleep), not slowness.
+pub(crate) const BATTERY_SLEEP_PROBE_TIMEOUT: Duration = Duration::from_millis(700);
+
+/// Consecutive probe timeouts before a session is declared asleep. One
+/// timeout can be a lost datagram; three in a row on an already-quiet
+/// session is the sleep signal. Hysteresis per SPEC.md §3.5 /
+/// nodelink issue #18: without it, a single dropped probe flips the
+/// camera asleep↔awake and the flapping wakes the radio it was meant to
+/// observe.
+pub(crate) const BATTERY_SLEEP_PROBE_HYSTERESIS: u32 = 3;
+
+/// Derived sleep verdict of the hysteresis counter. Pure data; the
+/// transport probe lives in [`sleep_probe_once`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SleepProbeVerdict {
+	/// The session answered: the camera is awake.
+	Awake,
+	/// `consecutive_timeouts` timeouts in a row, below the hysteresis
+	/// threshold. Not enough evidence to declare sleep yet.
+	Uncertain,
+	/// `consecutive_timeouts` reached [`BATTERY_SLEEP_PROBE_HYSTERESIS`].
+	Sleep,
+}
+
+/// What one sleep probe outcome says about the radio.
+///
+/// Tri-state on purpose:
+/// - **Timeout** (`Err(Elapsed)`) is the only sleep evidence.
+/// - **Answer** (`Ok(Ok(_))` or a camera refusal) proves the session
+///   alive: the radio is up.
+/// - **Transport** (any other `Ok(Err(_))`: dropped connection, IO,
+///   unintelligible XML not a plain refusal) says nothing about sleep —
+///   neither conclusive awake nor sleep evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SleepProbeTick {
+	/// The camera answered (or refused): the session is alive.
+	Awake,
+	/// The probe timed out: sleep evidence.
+	Timeout,
+	/// A transport error: no evidence either way.
+	Transport,
+}
+
+/// Classify one probe outcome. Pure; unit-testable with no camera.
+pub(crate) fn classify_sleep_probe_tick<T>(outcome: &TickResult<T>) -> SleepProbeTick {
+	match outcome {
+		Ok(Ok(_)) => SleepProbeTick::Awake,
+		Ok(Err(CoreError::UnintelligibleReply { .. })) => SleepProbeTick::Awake,
+		Ok(Err(_)) => SleepProbeTick::Transport,
+		Err(_) => SleepProbeTick::Timeout,
+	}
+}
+
+/// Pure hysteresis fold: consecutive-timeout counter and verdict after
+/// one probe.
+///
+/// - `Awake` (the camera answered) is a conclusive awake verdict and
+///   resets the streak;
+/// - `Timeout` increments the streak and declares `Sleep` at
+///   `hysteresis`, `Uncertain` below it;
+/// - `Transport` keeps the streak **unchanged** and leaves `Uncertain`
+///   — it is neither evidence of sleep nor a reply proving the radio up,
+///   so it must not reset the sleep streak nor declare awake.
+pub(crate) fn advance_sleep_probe_counter(
+	consecutive_timeouts: u32,
+	tick: SleepProbeTick,
+	hysteresis: u32,
+) -> (u32, SleepProbeVerdict) {
+	match tick {
+		SleepProbeTick::Awake => (0, SleepProbeVerdict::Awake),
+		SleepProbeTick::Transport => (consecutive_timeouts, SleepProbeVerdict::Uncertain),
+		SleepProbeTick::Timeout => {
+			let next = consecutive_timeouts.saturating_add(1);
+			let verdict = if next >= hysteresis {
+				SleepProbeVerdict::Sleep
+			} else {
+				SleepProbeVerdict::Uncertain
+			};
+			(next, verdict)
+		}
+	}
+}
+
+/// One sleep probe: a single `battery_info()` (frame 253) under
+/// [`BATTERY_SLEEP_PROBE_TIMEOUT`], returning whether it timed out.
+///
+/// This is a *derived state* instrument, not a poll: it must be called
+/// only at a natural moment (session teardown, an explicit query),
+/// never from a free-running ticker. A periodic probe here is exactly
+/// the nodelink issue #18 "perpetual sleeping/awake cycle" trap —
+/// probing keeps the radio awake and burns the battery the probe was
+/// meant to measure.
+pub(crate) async fn sleep_probe_once(camera: &dyn CameraDriver) -> SleepProbeTick {
+	let outcome: TickResult<()> =
+		tokio::time::timeout(BATTERY_SLEEP_PROBE_TIMEOUT, camera.battery_info())
+			.await
+			.map(|r| r.map(|_| ()));
+	classify_sleep_probe_tick(&outcome)
+}
+
+/// Ceiling of one on-demand `query/sleep` dispatch: at most this many
+/// probes before the dispatcher stops and reports `Uncertain`. The
+/// hysteresis needs [`BATTERY_SLEEP_PROBE_HYSTERESIS`] consecutive
+/// timeouts to declare `Sleep`, or one answer to declare `Awake`; the
+/// ceiling is reachable because a transport error (`SleepProbeTick::Transport`)
+/// leaves the streak unchanged, so a session stuck in transport errors
+/// walks the ceiling and reports `Uncertain` — the honest "not enough
+/// evidence" verdict.
+pub(crate) const SLEEP_PROBE_MAX_QUERIES: u32 = 5;
+
+/// Run the hysteresis sleep probe as a bounded loop and return the final
+/// verdict.
+///
+/// The loop stops on a conclusive verdict (`Awake` on the first answer,
+/// `Sleep` at [`BATTERY_SLEEP_PROBE_HYSTERESIS`] consecutive timeouts —
+/// the same rule as the teardown probe, see [`advance_sleep_probe_counter`]),
+/// or on the [`SLEEP_PROBE_MAX_QUERIES`] probe ceiling. When it stops
+/// without a verdict it reports [`SleepProbeVerdict::Uncertain`] — the
+/// operator asked a question and must get an answer, even an honest
+/// "not enough evidence" (a session stuck in transport errors).
+pub(crate) async fn sleep_probe_bounded(camera: &dyn CameraDriver) -> SleepProbeVerdict {
+	let mut consecutive_timeouts = 0u32;
+	for _ in 0..SLEEP_PROBE_MAX_QUERIES {
+		let tick = sleep_probe_once(camera).await;
+		let (next, verdict) =
+			advance_sleep_probe_counter(consecutive_timeouts, tick, BATTERY_SLEEP_PROBE_HYSTERESIS);
+		consecutive_timeouts = next;
+		if verdict != SleepProbeVerdict::Uncertain {
+			return verdict;
+		}
+	}
+	SleepProbeVerdict::Uncertain
+}
+
 /// Poll `battery_info()` and publish `status/battery_level`.
 ///
 /// Gives up once the camera has refused the command
 /// `BATTERY_MAX_UNSUPPORTED` times in a row **and has never once
 /// answered it**, setting `battery_unsupported` so `spawn_session_tasks`
-/// doesn't re-probe on the next reconnect. Mains-powered models have no
-/// battery and refuse every probe; without the give-up they are re-asked
-/// every `battery_update` ms for the life of the process.
+/// doesn't re-probe until the latch expires (`BATTERY_UNSUPPORTED_REARM`).
+/// Mains-powered models have no battery and refuse every probe; without
+/// the give-up they are re-asked every `battery_update` ms; the latch
+/// caps that at one probe window per 24 h per camera.
 ///
 /// The never-answered condition is what makes the latch safe. A camera
 /// that has produced even one battery level has proven the hardware is
@@ -528,7 +819,7 @@ pub(crate) fn advance_battery_counter(
 /// `classify_battery_tick` cannot distinguish from a refusal — can
 /// never silence a real battery.
 #[allow(clippy::too_many_arguments)]
-pub async fn battery_poller(
+pub(crate) async fn battery_poller(
 	camera_name: String,
 	bc_camera: Arc<dyn CameraDriver>,
 	mqtt: SharedMqttClient,
@@ -536,7 +827,7 @@ pub async fn battery_poller(
 	interval_ms: u64,
 	cancel: CancellationToken,
 	status_cache: Arc<StatusCache>,
-	battery_unsupported: Arc<AtomicBool>,
+	battery_unsupported: Arc<BatteryLatch>,
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
 	let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
@@ -552,6 +843,8 @@ pub async fn battery_poller(
 
 	let mut consecutive_unsupported: u32 = 0;
 	let mut ever_succeeded = false;
+	// Throttled failure log state (one warn per 5 min at most).
+	let mut last_failure_log: Option<std::time::Instant> = None;
 
 	loop {
 		tokio::select! {
@@ -574,33 +867,200 @@ pub async fn battery_poller(
 				match &tick {
 					Ok(Ok(info)) => {
 						ever_succeeded = true;
-						let level = info.battery_percent.min(100) as u8;
-						tracing::debug!(camera = %camera_name, battery = level, "Battery level");
-						let _ = publisher.publish_battery_level(level).await;
-						status_cache.set_battery_level(level);
+						// No fabricated default: publish the level only when
+						// the camera printed the tag. A reply without it
+						// still counts as success (the command was answered).
+						if let Some(pct) = info.battery_percent {
+							let level = pct.min(100) as u8;
+							tracing::debug!(camera = %camera_name, battery = level, "Battery level");
+							let _ = publisher.publish_battery_level(level).await;
+							status_cache.set_battery_level(level);
+						}
 					}
+					// Failures are visible at warn, throttled to one every
+					// 5 minutes per session: a silent debug hid a
+					// persistently unanswered command from operators.
 					Ok(Err(e)) => {
-						tracing::debug!(camera = %camera_name, error = %e, "Battery poll failed");
+						log_throttled_battery_failure(
+							&mut last_failure_log,
+							&camera_name,
+							Some(&e.to_string()),
+							false,
+						);
 					}
 					Err(_) => {
-						tracing::debug!(camera = %camera_name, "Battery poll timed out");
+						log_throttled_battery_failure(&mut last_failure_log, &camera_name, None, true);
 					}
 				}
 
 				if streak_tripped && !ever_succeeded {
-					battery_unsupported.store(true, Ordering::Release);
-					tracing::warn!(
-						camera = %camera_name,
-						"Camera refused every battery query — it appears to have no \
-						 battery. Disabling battery polling for this camera. Set \
-						 `enable_battery = false` under [cameras.mqtt] to make this \
-						 permanent and silence this warning at startup."
-					);
+						battery_unsupported.latch();
+						tracing::warn!(
+							camera = %camera_name,
+							"Camera refused every battery query — it appears to have no \
+							 battery. Pausing battery polling for this camera; it will \
+							 probe again after {} h. Set `enable_battery = false` under \
+							 [cameras.mqtt] to silence this warning at startup.",
+							 BATTERY_UNSUPPORTED_REARM.as_secs() / 3600
+						);
 					break;
 				}
 			}
 		}
 	}
+}
+
+// ── Battery Push Listener (frame 252) ────────────────────────────────
+
+/// Minimum spacing between two battery-push publications, and the
+/// "percent changed" escape hatch. A camera streaming can emit 252
+/// every second; the retained topics must not see that many writes.
+pub(crate) const BATTERY_PUSH_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Shared state of the 252 push handler: throttling bookkeeping plus
+/// the publishing handles. `std::sync::Mutex` because the handler runs
+/// synchronously inside the connection's dispatch task.
+struct BatteryPushThrottle {
+	/// When the last push publication happened.
+	last_publish: Option<std::time::Instant>,
+	/// The `batteryPercent` of the last published push.
+	last_percent: Option<u32>,
+}
+
+/// Shared state of the 252 push handler: throttling bookkeeping plus
+/// the publishing handles. `std::sync::Mutex` because the handler runs
+/// synchronously inside the connection's dispatch task.
+struct BatteryPushState {
+	/// Both throttle fields live behind ONE mutex, so the check and the
+	/// record of the publish decision cannot interleave between two
+	/// spawned publications.
+	throttle: std::sync::Mutex<BatteryPushThrottle>,
+	camera_name: String,
+	status_cache: Arc<StatusCache>,
+	mqtt: SharedMqttClient,
+	topic_prefix: String,
+}
+
+/// Decide whether a push may publish: `true` when the percent changed
+/// since the last publish, else when the minimum interval elapsed.
+/// Pure, so the rate-limit table can be unit-tested.
+fn push_publish_due(
+	last_publish: Option<std::time::Instant>,
+	last_percent: Option<u32>,
+	push_percent: Option<u32>,
+	now: std::time::Instant,
+	min_interval: Duration,
+) -> bool {
+	let changed = match (push_percent, last_percent) {
+		(Some(new), Some(old)) => new != old,
+		(Some(_), None) => true,
+		_ => false,
+	};
+	if changed {
+		return true;
+	}
+	match last_publish {
+		None => true,
+		Some(t) => now.duration_since(t) >= min_interval,
+	}
+}
+
+/// Install the camera-initiated `<BatteryInfoList>` (252) handler and
+/// forward every decoded push to the status topics.
+///
+/// The camera emits 252 on login and on low-battery events — and, on
+/// some firmwares, once per second while a stream is open. Publications
+/// are therefore rate-limited: at most one publish per
+/// `BATTERY_PUSH_MIN_INTERVAL`, unless `batteryPercent` changed since
+/// the last publish (a real change is worth publishing at once). The
+/// poller (frame 253) stays the source of truth for the level; this
+/// listener only keeps the states fresher between polls.
+///
+/// Must be called at most once per connection: the handler table keys
+/// one handler per message id.
+pub async fn battery_push_listener(
+	bc_camera: Arc<bairelay_neolink_core::bc_protocol::BcCamera>,
+	camera_name: String,
+	mqtt: SharedMqttClient,
+	topic_prefix: String,
+	status_cache: Arc<StatusCache>,
+) -> Result<(), bairelay_neolink_core::Error> {
+	let state = Arc::new(BatteryPushState {
+		throttle: std::sync::Mutex::new(BatteryPushThrottle {
+			last_publish: None,
+			last_percent: None,
+		}),
+		camera_name: camera_name.clone(),
+		status_cache,
+		mqtt,
+		topic_prefix,
+	});
+	let state_c = Arc::clone(&state);
+	bc_camera
+		.on_battery_info_list(move |push| {
+			let state = Arc::clone(&state_c);
+			// The handler must not block the connection's dispatch task
+			// on broker I/O: hand the publish to its own task. The
+			// throttle state lives in `state`, so a burst of pushes is
+			// serialised by the mutexes, not raced.
+			tokio::spawn(async move {
+				let publisher =
+					StatusPublisher::new(&state.mqtt, &state.topic_prefix, &state.camera_name);
+				if let Err(e) = publish_battery_push(&state, &publisher, push).await {
+					tracing::debug!(
+						camera = %state.camera_name,
+						error = %e,
+						"publishing the battery push failed"
+					);
+				}
+			});
+		})
+		.await?;
+	Ok(())
+}
+
+async fn publish_battery_push(
+	state: &Arc<BatteryPushState>,
+	publisher: &StatusPublisher<'_>,
+	push: bairelay_neolink_core::bc_protocol::BatteryPush,
+) -> Result<(), bairelay_mqtt::MqttError> {
+	// Decide and record under a single guard: a check-then-act split across
+	// two lock scopes let two concurrent 252 frames both read "due" and
+	// publish twice. The throttle is recorded before the (awaiting) broker
+	// calls so later frames see it; a publish failure leaves the throttle
+	// set — a retried push waits for the interval or a percent change.
+	let due = {
+		let mut t = state.throttle.lock().unwrap_or_else(|p| p.into_inner());
+		let due = push_publish_due(
+			t.last_publish,
+			t.last_percent,
+			push.battery_percent,
+			std::time::Instant::now(),
+			BATTERY_PUSH_MIN_INTERVAL,
+		);
+		if due {
+			t.last_publish = Some(std::time::Instant::now());
+			t.last_percent = push.battery_percent;
+		}
+		due
+	};
+	if !due {
+		return Ok(());
+	}
+
+	// Level: only when the camera printed the tag (no fabricated
+	// default), same topic and format as the poller.
+	if let Some(pct) = push.battery_percent {
+		let level = pct.min(100) as u8;
+		publisher.publish_battery_level(level).await?;
+		state.status_cache.set_battery_level(level);
+	}
+
+	// The five family leaves, through the same publisher as the settings
+	// engine: absent tags are cleared, never defaulted.
+	let mut sink = crate::settings::Sink::broker(publisher);
+	crate::settings::publish_battery(&mut sink, &push.info).await;
+	Ok(())
 }
 
 // ── Preview Poller ───────────────────────────────────────────────────
@@ -1318,8 +1778,6 @@ mod tests {
 	use bairelay_mqtt::test_support::MockHandle;
 	use bairelay_neolink_core::bc_protocol::{AiObject, CameraDriver, FakeCameraBuilder};
 	use bytes::Bytes;
-	use std::sync::atomic::{AtomicBool, Ordering};
-
 	/// Helper: every status-publishing task takes an `Arc<StatusCache>`
 	/// as its final argument. Tests that don't assert on cache contents
 	/// pass a fresh default. Wrapped in a helper to keep the call sites
@@ -1385,6 +1843,7 @@ mod tests {
 			empty_cache(),
 			CameraCapabilities::default(),
 			None,
+			None,
 		));
 
 		// Push a Start event and wait briefly for the publish to
@@ -1421,7 +1880,7 @@ mod tests {
 		let fake = FakeCameraBuilder::new()
 			.with_battery_info(|| {
 				Ok(BatteryInfo {
-					battery_percent: 77,
+					battery_percent: Some(77),
 					..Default::default()
 				})
 			})
@@ -1439,7 +1898,7 @@ mod tests {
 			20,
 			cancel.clone(),
 			empty_cache(),
-			Arc::new(AtomicBool::new(false)),
+			Arc::new(BatteryLatch::default()),
 		));
 
 		let saw_level = await_publish_matching(&mock, Duration::from_secs(2), |(t, p, r)| {
@@ -1477,7 +1936,7 @@ mod tests {
 					))
 				} else {
 					Ok(BatteryInfo {
-						battery_percent: 33,
+						battery_percent: Some(33),
 						..Default::default()
 					})
 				}
@@ -1496,7 +1955,7 @@ mod tests {
 			20,
 			cancel.clone(),
 			empty_cache(),
-			Arc::new(AtomicBool::new(false)),
+			Arc::new(BatteryLatch::default()),
 		));
 
 		let saw_level = await_publish_matching(&mock, Duration::from_secs(3), |(t, p, _)| {
@@ -1606,6 +2065,166 @@ mod tests {
 	/// A camera that refuses `battery_info` on every poll must make the
 	/// poller give up: the task exits on its own, sets the shared
 	/// "unsupported" flag, and publishes nothing.
+	/// The latch is a pause, not a sentence: once the TTL has elapsed
+	/// it re-arms itself so a later session may probe again.
+	#[test]
+	fn battery_latch_rearms_after_its_ttl() {
+		let latch = BatteryLatch::with_ttl(Duration::from_millis(30));
+		assert!(!latch.is_latched(), "a fresh latch is open");
+
+		latch.latch();
+		assert!(latch.is_latched(), "the verdict holds while fresh");
+
+		// Wait out the TTL: the next check re-arms automatically.
+		std::thread::sleep(Duration::from_millis(40));
+		assert!(
+			!latch.is_latched(),
+			"an expired verdict must re-arm so the camera is probed again"
+		);
+		assert!(!latch.is_latched(), "and it stays re-armed");
+
+		// And it can latch again: the give-up is per streak, not once ever.
+		latch.latch();
+		assert!(latch.is_latched());
+		latch.clear();
+		assert!(!latch.is_latched());
+	}
+
+	// ── Sleep probe (253, hysteresis) ───────────────────────────────
+
+	/// The pure fold: `Sleep` only after N consecutive timeouts,
+	/// `Uncertain` below the threshold, `Awake` on the first answer,
+	/// transport errors leave the streak unchanged, and any answer resets
+	/// the streak.
+	#[test]
+	fn sleep_probe_hysteresis_declares_sleep_only_after_n_timeouts() {
+		let n = BATTERY_SLEEP_PROBE_HYSTERESIS;
+		assert_eq!(n, 3, "the hysteresis constant is part of the contract");
+
+		// Below the threshold: not sleep yet.
+		let (streak, verdict) = advance_sleep_probe_counter(0, SleepProbeTick::Timeout, n);
+		assert_eq!((streak, verdict), (1, SleepProbeVerdict::Uncertain));
+		let (streak, verdict) = advance_sleep_probe_counter(streak, SleepProbeTick::Timeout, n);
+		assert_eq!((streak, verdict), (2, SleepProbeVerdict::Uncertain));
+
+		// The threshold: sleep.
+		let (streak, verdict) = advance_sleep_probe_counter(streak, SleepProbeTick::Timeout, n);
+		assert_eq!((streak, verdict), (3, SleepProbeVerdict::Sleep));
+
+		// One answer anywhere clears the streak and declares awake.
+		let (streak, verdict) = advance_sleep_probe_counter(2, SleepProbeTick::Awake, n);
+		assert_eq!((streak, verdict), (0, SleepProbeVerdict::Awake));
+
+		// A transport error keeps the streak and stays uncertain: it is
+		// neither sleep evidence nor proof the radio is up.
+		let (streak, verdict) = advance_sleep_probe_counter(2, SleepProbeTick::Transport, n);
+		assert_eq!((streak, verdict), (2, SleepProbeVerdict::Uncertain));
+
+		// A timeout after an answer starts over: no accumulation
+		// across gaps.
+		let (streak, _) = advance_sleep_probe_counter(0, SleepProbeTick::Awake, n);
+		let (streak, verdict) = advance_sleep_probe_counter(streak, SleepProbeTick::Timeout, n);
+		assert_eq!((streak, verdict), (1, SleepProbeVerdict::Uncertain));
+	}
+
+	/// A session stuck in transport errors never answers and never times
+	/// out cleanly: the bounded loop stops on the probe ceiling and reports
+	/// `Uncertain` — the genuinely reachable ceiling verdict.
+	#[tokio::test]
+	async fn sleep_probe_bounded_reports_uncertain_on_transport_errors() {
+		// A driver that answers every probe with a non-refusal transport
+		// error: neither a timeout (sleep evidence) nor a reply (awake).
+		// The fold leaves the streak unchanged, so the bounded loop walks
+		// the probe ceiling and returns `Uncertain` — the genuinely reachable
+		// ceiling verdict (this is why `uncertain` exists).
+		let fake = FakeCameraBuilder::new()
+			.with_battery_info(|| Err(CoreError::Other("transport down")))
+			.build();
+		let verdict = sleep_probe_bounded(&*fake).await;
+		assert_eq!(verdict, SleepProbeVerdict::Uncertain);
+	}
+
+	/// Only a transport timeout counts; an answer (even a refusal)
+	/// resets the streak — same rule as the battery-unsupported
+	/// classifier, applied to the sleep signal.
+	#[tokio::test]
+	async fn sleep_probe_tick_classification_counts_only_timeouts() {
+		use bairelay_neolink_core::bc::xml::BatteryInfo;
+
+		let ok: TickResult<BatteryInfo> = Ok(Ok(BatteryInfo::default()));
+		let refused: TickResult<BatteryInfo> = Ok(Err(battery_refused()));
+		// Real timeout outcome: a `pending()` camera under tokio's time.
+		let transport: TickResult<BatteryInfo> = Err(tokio::time::timeout(
+			Duration::from_millis(1),
+			tokio::time::sleep(Duration::from_secs(60)),
+		)
+		.await
+		.unwrap_err());
+
+		assert_eq!(classify_sleep_probe_tick(&ok), SleepProbeTick::Awake);
+		assert_eq!(
+			classify_sleep_probe_tick(&refused),
+			SleepProbeTick::Awake,
+			"a refusal is an answer: the radio is up"
+		);
+		assert_eq!(
+			classify_sleep_probe_tick(&transport),
+			SleepProbeTick::Timeout,
+			"only the timeout is sleep evidence"
+		);
+		let other_transport: TickResult<BatteryInfo> = Ok(Err(CoreError::Other("dropped")));
+		assert_eq!(
+			classify_sleep_probe_tick(&other_transport),
+			SleepProbeTick::Transport
+		);
+	}
+
+	/// The constants pin the nodelink values: 700 ms probe, hysteresis 3.
+	#[test]
+	fn sleep_probe_constants_match_the_nodelink_values() {
+		assert_eq!(BATTERY_SLEEP_PROBE_TIMEOUT, Duration::from_millis(700));
+		assert_eq!(BATTERY_SLEEP_PROBE_HYSTERESIS, 3);
+	}
+
+	/// The push rate limit: unchanged percent publishes at most once
+	/// per interval; a changed percent publishes at once.
+	#[test]
+	fn battery_push_rate_limit_publishes_on_change_and_throttles_the_rest() {
+		let t0 = std::time::Instant::now();
+		let interval = BATTERY_PUSH_MIN_INTERVAL;
+
+		// First push ever: publish.
+		assert!(push_publish_due(None, None, Some(50), t0, interval));
+		let last = t0;
+
+		// Same percent shortly after: throttled.
+		assert!(!push_publish_due(
+			Some(last),
+			Some(50),
+			Some(50),
+			t0 + Duration::from_secs(5),
+			interval
+		));
+
+		// Changed percent: publish immediately, even inside the window.
+		assert!(push_publish_due(
+			Some(last),
+			Some(50),
+			Some(49),
+			t0 + Duration::from_secs(5),
+			interval
+		));
+
+		// Past the window: publish again even unchanged.
+		assert!(push_publish_due(
+			Some(last),
+			Some(50),
+			Some(50),
+			t0 + interval + Duration::from_secs(1),
+			interval
+		));
+	}
+
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn battery_poller_gives_up_after_repeated_refusals() {
 		let fake = FakeCameraBuilder::new()
@@ -1615,7 +2234,7 @@ mod tests {
 
 		let cancel = CancellationToken::new();
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let unsupported = Arc::new(AtomicBool::new(false));
+		let unsupported = Arc::new(BatteryLatch::default());
 
 		let task = tokio::spawn(battery_poller(
 			"cam1".to_string(),
@@ -1637,7 +2256,7 @@ mod tests {
 			"battery_poller should exit on its own after {BATTERY_MAX_UNSUPPORTED} refusals"
 		);
 		assert!(
-			unsupported.load(Ordering::Acquire),
+			unsupported.is_latched(),
 			"give-up path must set the battery_unsupported flag so reconnects don't re-probe"
 		);
 		assert!(
@@ -1667,7 +2286,7 @@ mod tests {
 					"transient test failure",
 				)),
 				_ => Ok(BatteryInfo {
-					battery_percent: 42,
+					battery_percent: Some(42),
 					..Default::default()
 				}),
 			})
@@ -1676,7 +2295,7 @@ mod tests {
 
 		let cancel = CancellationToken::new();
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let unsupported = Arc::new(AtomicBool::new(false));
+		let unsupported = Arc::new(BatteryLatch::default());
 
 		let task = tokio::spawn(battery_poller(
 			"cam1".to_string(),
@@ -1702,7 +2321,7 @@ mod tests {
 			"two refusals broken by a transient error must not disable the poller"
 		);
 		assert!(
-			!unsupported.load(Ordering::Acquire),
+			!unsupported.is_latched(),
 			"battery_unsupported must stay clear when the streak was broken"
 		);
 	}
@@ -1724,7 +2343,7 @@ mod tests {
 				// One good reading, then refuse forever.
 				if call_c.fetch_add(1, Ordering::AcqRel) == 0 {
 					Ok(BatteryInfo {
-						battery_percent: 55,
+						battery_percent: Some(55),
 						..Default::default()
 					})
 				} else {
@@ -1736,7 +2355,7 @@ mod tests {
 
 		let cancel = CancellationToken::new();
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let unsupported = Arc::new(AtomicBool::new(false));
+		let unsupported = Arc::new(BatteryLatch::default());
 
 		let task = tokio::spawn(battery_poller(
 			"cam1".to_string(),
@@ -1766,7 +2385,7 @@ mod tests {
 			"test must actually drive more refusals than the streak limit"
 		);
 		assert!(
-			!unsupported.load(Ordering::Acquire),
+			!unsupported.is_latched(),
 			"a camera that has answered once must never be latched as batteryless"
 		);
 	}
@@ -2065,6 +2684,7 @@ mod tests {
 			empty_cache(),
 			CameraCapabilities::default(),
 			None,
+			None,
 		));
 
 		// Start then Stop in quick succession.
@@ -2126,6 +2746,7 @@ mod tests {
 			hold,
 			empty_cache(),
 			CameraCapabilities::default(),
+			None,
 			None,
 		));
 
@@ -2199,6 +2820,7 @@ mod tests {
 			empty_cache(),
 			CameraCapabilities::default(),
 			None,
+			None,
 		));
 
 		// Start → Stop → Start, all within the hold-down window.
@@ -2267,6 +2889,7 @@ mod tests {
 			empty_cache(),
 			CameraCapabilities::default(),
 			None,
+			None,
 		));
 
 		motion_tx
@@ -2326,6 +2949,7 @@ mod tests {
 			Duration::from_secs(30),
 			empty_cache(),
 			CameraCapabilities::default(),
+			None,
 			None,
 		));
 
@@ -2423,6 +3047,7 @@ mod tests {
 				Arc::clone(&cache),
 				caps,
 				held_press_window,
+				None,
 			));
 			Self {
 				txs,
@@ -2691,7 +3316,7 @@ mod tests {
 
 	/// A press during active motion leaves the release to the Stop.
 	#[tokio::test(start_paused = true)]
-	async fn motion_listener_doorbell_press_never_shortens_active_motion() {
+	async fn motion_listener_doorbell_press_never_shortens_enables_motion() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
 
 		rig.send(now_start(), None, false).await;
@@ -3238,6 +3863,7 @@ mod tests {
 			empty_cache(),
 			CameraCapabilities::default(),
 			None,
+			None,
 		));
 
 		// Give the listener enough wall time to invoke
@@ -3306,7 +3932,7 @@ mod tests {
 			20,
 			cancel.clone(),
 			empty_cache(),
-			Arc::new(AtomicBool::new(false)),
+			Arc::new(BatteryLatch::default()),
 		));
 		// Advance past the first tick (20 ms) plus the 10 s per-tick timeout.
 		tokio::time::advance(Duration::from_secs(11)).await;
@@ -3444,7 +4070,7 @@ mod tests {
 			10,
 			cancel.clone(),
 			empty_cache(),
-			Arc::new(AtomicBool::new(false)),
+			Arc::new(BatteryLatch::default()),
 		));
 		tokio::time::sleep(Duration::from_millis(100)).await; // request now pending
 		cancel.cancel();
@@ -4103,6 +4729,8 @@ mod tests {
 			("http://exa mple.com/x", None),
 			("http://example.com\u{1b}[31m/x", None),
 			("http://ex\nample.com/x", None),
+			// This module keeps non-ASCII values on purpose: they stand in for what an operator
+			// would type or a camera would answer, so they are data being tested, not prose to translate.
 			("http://éxample.com/x", None),
 		] {
 			assert_eq!(url_host(url), want, "{url:?}");

@@ -47,6 +47,17 @@ impl Decoder for BcUdpCodex {
 				log::trace!("   Decoding: Relay terminate");
 				Err(Error::RelayTerminate)
 			}
+			// SPEC.md §3.4 / §7 gap 6: D2C_DISC is the camera
+			// telling us the session is over (idle, sleep, session limit).
+			// Turning it into a decode error tears the connection down,
+			// which ends the bridge session through the normal path
+			// (keepalive probe fails -> teardown_session_tasks -> logout).
+			// That is the passive death signal nodelink exploits with a
+			// 10 s cooldown / 120 s storm guard; the bridge has no such
+			// throttle yet — a camera flapping D2C_DISC would flap the
+			// session. Left as a deliberate gap (SPEC.md §7 gap 6):
+			// do not add cooldown logic without a pcap showing the real
+			// storm pattern on this firmware.
 			Ok(BcUdp::Discovery(UdpDiscovery {
 				payload: UdpXml::D2cDisc(_),
 				..

@@ -19,8 +19,10 @@ use crate::cli_convert::{
 	service_name_to_core,
 };
 use crate::oneshot::{
-	abilities, battery, errors::UsageError, floodlight, output::Outcome, pir, presets, ptz, reboot,
-	services, set_time, siren, snapshot, status_light, users, version, webhook,
+	abilities, audio_bridge, battery, email_cmd, errors::UsageError, floodlight, ir_led,
+	light_schedule_cmd, link, output::Outcome, ping_cmd, pir, presets, ptz, reboot, services,
+	set_time, siren, snapshot, status_light, streams_cmd, support, talk, talk_capability, time_cmd,
+	uid_cmd, users, version, webhook, zoom_cmd,
 };
 
 /// Pre-flight check for `snapshot --json`: the JSON status line and
@@ -89,6 +91,50 @@ pub async fn dispatch_oneshot(
 		Command::Siren(_) => siren::run(cam).await,
 		Command::Abilities(_) => abilities::run(cam).await,
 		Command::Webhook(_) => webhook::run(cam).await,
+		// The night-vision LEDs ride the `<LedState>` tag through the trait's
+		// `irled_light_set` / `get_ledstate` pair (see `ir_led`); the status light
+		// on the housing stays a separate command.
+		Command::IrLed { state, .. } => ir_led::run(cam, *state).await,
+		// Two single-read diagnostics, both trait methods (`get_linktype`,
+		// `get_support`): no reason to make them cross the concrete seam.
+		Command::Link(_) => link::run(cam).await,
+		Command::Support(_) => support::run(cam).await,
+		// `settings`, `time`, `zoom` and `streams` need the concrete `BcCamera`
+		// (their reads live pointedly not on `CameraDriver`), so the real bodies
+		// are dispatched from `run_support` before this seam. Reaching these arms
+		// means that branch was skipped — same convention as `talk-ability`.
+		Command::Settings { .. } => {
+			anyhow::bail!(
+				"settings requires a concrete BcCamera; not supported through CameraDriver"
+			)
+		}
+		Command::Time(_) => time_cmd::run_via_driver(cam).await,
+		Command::Zoom(_) => zoom_cmd::run_via_driver(cam).await,
+		Command::Streams(_) => streams_cmd::run_via_driver(cam).await,
+		// The four from the second tranche, same reason: `<Email>` / `<EmailTask>`,
+		// `<FloodlightTask>`, `<Uid>` and the protocol ping are all reads of the
+		// concrete session and pointedly not trait methods. These arms deliberately
+		// do *not* build the command's `Edit`: for `email` that would mean resolving
+		// a credential — possibly prompting for one — on a route that is about to
+		// refuse the command.
+		Command::Email { .. } => email_cmd::run_via_driver(cam).await,
+		Command::LightSchedule(_) => light_schedule_cmd::run_via_driver(cam).await,
+		Command::Uid(_) => uid_cmd::run_via_driver(cam).await,
+		Command::Ping(_) => ping_cmd::run_via_driver(cam).await,
+		// And for the audioCfg read/write: `get_audio_cfg` / `set_audio_cfg`
+		// are on `BcCamera`, not on the trait (see `audio_settings`).
+		Command::AudioSettings { .. } => crate::oneshot::audio_settings::run_via_driver(cam).await,
+		// Same for the chime family (see `chime_settings`).
+		Command::ChimeSettings { .. } => crate::oneshot::chime_settings::run_via_driver(cam).await,
+		// Diagnostic route: the real body needs the concrete `BcCamera` and
+		// is dispatched from `run_oneshot` before this seam. Reaching this
+		// arm means that branch was skipped.
+		Command::TalkAbility(_) => talk_capability::run_via_driver(cam).await,
+		// Same story for the two talk senders: `talk` / `talk_stream` are not
+		// on the trait, so the concrete route in `run_support` must catch them
+		// first. Reaching these arms means that branch was skipped.
+		Command::Talk { .. } => talk::run_via_driver(cam).await,
+		Command::AudioBridge { .. } => audio_bridge::run_via_driver(cam).await,
 		Command::Presets(_) => presets::run(cam).await,
 		Command::SetTime(_) => set_time::run(cam).await,
 		Command::Snapshot {
@@ -187,6 +233,14 @@ pub async fn dispatch_oneshot(
 				"internal: cloud-authorise routed through camera dispatch"
 			))
 		}
+		Command::AudioCheck { .. } => {
+			// `main::async_main` dispatches `audio-check` before the one-shot
+			// pipeline runs (it needs no camera and no config file); reaching
+			// this arm means the early-return was bypassed. Programmer bug.
+			Err(anyhow::anyhow!(
+				"internal: audio-check routed through camera dispatch"
+			))
+		}
 		Command::RenderHassioConfig { .. } => {
 			// `main::async_main` dispatches `render-hassio-config`
 			// before the one-shot pipeline runs; reaching this arm
@@ -207,13 +261,13 @@ mod tests {
 
 	use super::*;
 	use crate::cli::{
-		OneShotArgs, PtzCommand, PtzDirection, ServiceAction, ServiceName, UserAction,
+		IrLedState, OneShotArgs, PtzCommand, PtzDirection, ServiceAction, ServiceName, UserAction,
 	};
 	use bairelay_neolink_core::bc::xml::{
-		BatteryInfo, HttpPort, HttpsPort, LedState, OnvifPort, PtzPreset, RfAlarmCfg, RtmpPort,
-		RtspPort, ServerPort, UserList, VersionInfo,
+		BatteryInfo, HttpPort, HttpsPort, LedState, LinkType, OnvifPort, PtzPreset, RfAlarmCfg,
+		RtmpPort, RtspPort, ServerPort, Support, UserList, VersionInfo,
 	};
-	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+	use bairelay_neolink_core::bc_protocol::{FakeCameraBuilder, LightState};
 
 	fn args() -> OneShotArgs {
 		OneShotArgs {
@@ -236,10 +290,10 @@ mod tests {
 		let fake = FakeCameraBuilder::new()
 			.with_battery_info(|| {
 				Ok(BatteryInfo {
-					battery_percent: 50,
-					voltage: 3800,
-					charge_status: "none".into(),
-					low_power: 0,
+					battery_percent: Some(50),
+					voltage: Some(3800),
+					charge_status: Some("none".into()),
+					low_power: Some(0),
 					..Default::default()
 				})
 			})
@@ -248,7 +302,7 @@ mod tests {
 			.await
 			.unwrap();
 		match out {
-			Outcome::Battery { percent, .. } => assert_eq!(percent, 50),
+			Outcome::Battery { percent, .. } => assert_eq!(percent, Some(50)),
 			other => panic!("unexpected: {other:?}"),
 		}
 	}
@@ -654,7 +708,7 @@ mod tests {
 	}
 
 	#[test]
-	fn snapshot_json_preflight_allows_non_snapshot_in_json_mode() {
+	fn snapshot_json_preflight_forbids_snapshot_in_json_mode() {
 		// --json on any non-Snapshot command is fine.
 		snapshot_json_preflight(true, &Command::Reboot(args())).unwrap();
 	}
@@ -708,6 +762,134 @@ mod tests {
 			assert!(
 				format!("{err:#}").contains("internal:"),
 				"error must mark itself as an internal/programmer-bug, got: {err:#}"
+			);
+		}
+	}
+
+	// ── The commands added for the Reolink read/write surface ───────────
+
+	#[tokio::test]
+	async fn dispatch_ir_led_reads_the_camera_text() {
+		let fake = FakeCameraBuilder::new()
+			.with_ledstate(|| {
+				Ok(LedState {
+					state: "open".into(),
+					..Default::default()
+				})
+			})
+			.build();
+		let cmd = Command::IrLed {
+			common: args(),
+			state: None,
+		};
+		let out = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
+		assert_eq!(
+			out,
+			Outcome::IrLed {
+				state: "on".into(),
+				raw: "open".into()
+			}
+		);
+	}
+
+	#[tokio::test]
+	async fn dispatch_ir_led_set_writes_then_reads_back() {
+		let fake = FakeCameraBuilder::new()
+			.with_ledstate(|| {
+				Ok(LedState {
+					state: "auto".into(),
+					..Default::default()
+				})
+			})
+			.build();
+		let cmd = Command::IrLed {
+			common: args(),
+			state: Some(IrLedState::Auto),
+		};
+		let out = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
+		assert_eq!(
+			out,
+			Outcome::IrLed {
+				state: "auto".into(),
+				raw: "auto".into()
+			}
+		);
+		assert_eq!(
+			*fake.calls().irled_light_set.lock().unwrap(),
+			vec![LightState::Auto]
+		);
+	}
+
+	#[tokio::test]
+	async fn dispatch_link_relays_the_camera_spelling() {
+		let fake = FakeCameraBuilder::new()
+			.with_linktype(|| {
+				Ok(LinkType {
+					link_type: "LAN".into(),
+				})
+			})
+			.build();
+		let out = dispatch_oneshot(&*fake, &Command::Link(args()), false)
+			.await
+			.unwrap();
+		assert_eq!(
+			out,
+			Outcome::Link {
+				link_type: "LAN".into()
+			}
+		);
+	}
+
+	#[tokio::test]
+	async fn dispatch_support_reads_the_block() {
+		let fake = FakeCameraBuilder::new()
+			.with_support(|| {
+				Ok(Support {
+					channel_num: Some(1),
+					..Default::default()
+				})
+			})
+			.build();
+		let out = dispatch_oneshot(&*fake, &Command::Support(args()), false)
+			.await
+			.unwrap();
+		let Outcome::Support { channel_num, .. } = out else {
+			panic!("wrong variant: {out:?}")
+		};
+		assert_eq!(channel_num, Some(1));
+	}
+
+	/// The four concrete-camera commands are intercepted in `run_support`
+	/// before this seam. Reaching one here means that branch was skipped, and the
+	/// error has to say so rather than pretend the read was attempted. (These
+	/// arms exist so the match stays exhaustive — adding a command must not be
+	/// able to fall through to a silently wrong arm.)
+	#[tokio::test]
+	async fn concrete_camera_commands_refuse_the_trait_route_by_name() {
+		let cases = [
+			(
+				Command::Settings {
+					common: args(),
+					families: vec!["image".into()],
+					set: vec![],
+				},
+				"settings",
+			),
+			(Command::Time(args()), "time"),
+			(Command::Zoom(args()), "zoom"),
+			(Command::Streams(args()), "streams"),
+		];
+		for (cmd, name) in cases {
+			let fake = FakeCameraBuilder::new().build();
+			let err = dispatch_oneshot(&*fake, &cmd, false).await.unwrap_err();
+			let text = format!("{err:#}");
+			assert!(
+				text.contains(name),
+				"{name}: the error must name the command: {text}"
+			);
+			assert!(
+				text.contains("concrete BcCamera"),
+				"{name}: the error must name the missing route: {text}"
 			);
 		}
 	}

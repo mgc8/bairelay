@@ -6,6 +6,43 @@ Static structure and dependency tables live in `docs/architecture.md`.
 
 ---
 
+## Documentation links this branch does not repair
+
+`cargo doc --workspace --no-deps --document-private-items` prints, on this branch, eight
+lines that read `warning: unresolved link to \`X\``. That phrase is what rustc 1.94 emits;
+the older wording `broken intra-doc link` matches nothing on this toolchain, so a check
+that greps for it reports zero on a repository full of dead links.
+
+Twenty-one of the twenty-nine warnings the branch inherited are fixed. The line is the
+branch's own footprint: a link is repaired when it sits in a file this branch already
+modifies, and left where it does not, because a feature branch that edits upstream
+documentation outside its own files widens its merge surface for no review gain.
+
+What is left, per file, and why:
+
+| dead links | file | why it stays |
+|---|---|---|
+| 2 | `crates/core/src/bc_protocol/connection/bcconn.rs` | never modified by this branch (`subscribe`, `handle_msg`) |
+| 1 | `crates/core/src/bc_protocol/connection/udpsource.rs` | never modified by this branch (`build_send_ack`) |
+| 1 | `crates/core/src/bc_protocol/set_helpers.rs` | never modified by this branch (`Error::SubscriberError`) |
+| 1 | `crates/rtsp/src/server/connection.rs` | never modified by this branch (`RtspMethod`) |
+| 1 | `src/oneshot/snapshot.rs` | never modified by this branch (`StreamData`) |
+| 1 | `src/startup_wake.rs` | never modified by this branch (`CameraDriver::get_snapshot`) |
+| 1 | `src/stream_source.rs` | never modified by this branch (`CameraHandle`) |
+
+These belong to a documentation-only change upstream, not to a settings-engine branch. If
+you run `cargo doc` and see eight warnings, this is the list, and none of them is new.
+
+One class rustdoc will never report, so the reading pass owns it: a doc comment whose link
+target does not exist but whose **display text** still reads like prose renders as literal
+text and warns about nothing. Two lines of that class were found by reading on this branch,
+both in documentation of the published surface, and both were removed rather than
+re-pointed because they described things that no code builds — a bridge topic
+`bairelay/<cam>/control/sonde/<serial>` that nothing serves, and a topic segment spelled
+`status/<famille>/reason` while the code builds `status/<family>/reason`. Where the link
+could be repaired it was, and where the item simply does not exist the sentence lost its
+link: a link to a method nobody defines is a more convincing lie than a plain sentence.
+
 ## `bairelay_neolink_core` API surface
 
 `BcCamera` is the production type. `CameraDriver` is the dyn-compatible trait the binary holds — production code mostly takes `Arc<dyn CameraDriver>`. `CameraHandle` keeps a parallel private `bc_camera_concrete: Arc<BcCamera>` for the two operations that aren't on the trait (`logout()` during shutdown; `StreamSource::start` for video pull loops).
@@ -42,7 +79,7 @@ Every async `BcCamera` method can hang indefinitely if the camera drops the TCP 
 | Operation         | Deadline |
 |-------------------|----------|
 | Connect           | 100 s (backstop; the discovery retry loop self-terminates in ~80 s) |
-| Keepalive         | 5 s      |
+| Keepalive         | 30 s     |
 | Pollers           | 10 s     |
 | Control commands  | 30 s     |
 | Logout            | 5 s      |
@@ -208,9 +245,9 @@ Without the separate token, per-camera teardown races the event-loop exit and hi
 
 Use `BcCamera::get_linktype()`, **not** `BcCamera::ping()` — matches neolink. Some cameras return `UnintelligibleReply` for link-type queries: treat that as success (camera is alive but doesn't support the query), not failure.
 
-Allow 5 consecutive failures before disconnecting. A single dropped packet shouldn't kill the connection.
+Allow 3 consecutive failures before disconnecting. A single dropped packet shouldn't kill the connection.
 
-Cadence shared between production and tests via `KEEPALIVE_INTERVAL = 5 s` and `KEEPALIVE_MAX_FAILURES = 5` constants in `src/camera.rs`. Two decision-table helpers are exported for testing under a paused virtual clock:
+Cadence shared between production and tests via `KEEPALIVE_INTERVAL = 30 s` and `KEEPALIVE_MAX_FAILURES = 3` constants in `src/camera.rs`. Two decision-table helpers are exported for testing under a paused virtual clock:
 
 - `classify_keepalive_tick(result)` — folds `Ok(Ok)` / `UnintelligibleReply-still-ok` / `Ok(Err)` / `Elapsed` into a `KeepaliveTickOutcome::{Ok, Failed}` binary outcome.
 - `advance_keepalive_counter(state, outcome, max_failures) -> (next_failures, should_break)` — drives the consecutive-failure counter (reset on Ok, saturate at max_failures, signal break at exactly `next == max_failures`).
@@ -256,7 +293,7 @@ Match neolink's wire behaviour exactly:
 - **Siren.** `bc.siren()` takes no arguments. Only fire on `"on"` payload; ignore `"off"`.
 - **Wakeup.** Acquires a wake lock immediately (triggers the camera connection), then waits for the camera to actually connect before starting the countdown. 2-minute connection timeout, respects the cancellation token.
 - **Reply convention.** After every control command, publish `"OK"` or `"FAIL"` (non-retained) to the same control topic. Enables HA automations to confirm command success.
-- **Query responses.** `query/battery` and `query/pir` serialise the full struct to XML via `quick_xml::se::to_writer` and publish to `status/battery` and `status/pir` respectively (non-retained).
+- **Query responses.** `query/battery` and `query/pir` serialise the full struct to XML via `quick_xml::se::to_writer` and publish to `status/battery` and `status/pir` respectively (non-retained). Absent battery tags are omitted from the serialised XML (`skip_serializing_if`), not written as zeros. The extra battery states are `voltage`, `current`, `temperature`, `charge_status`, `low_power`, plus `power_supply_status` (`powerSupplyStatus`), `battery_type` (`batteryType`), `low_battery_threshold` (`lowBatteryThreshold`) and `super_low_power` (`superLowPower`) — the SDK/RCLI fields of 252/253. `query/sleep` publishes its retained verdict on `status/sleep_verdict` (renamed from the colliding `status/sleep`); the probe stays log-only at session teardown.
 
 ---
 
@@ -349,6 +386,7 @@ Reconnect on transient network failures still uses `ReconnectBackoff::sleep_with
 - `bind_port = 0` rejected.
 - Update intervals (`battery_update`, `preview_update`, `floodlight_update`): ≥ 500 ms.
 - `idle_disconnect`: defaults `false`. Must be explicitly enabled for battery cameras.
+- `two_way_audio`: defaults `false`. Pure opt-in override of the ability gate — see [`docs/two-way-audio.md`](two-way-audio.md). Not part of the HA add-on's per-camera option set (`src/ha/options.rs`), so it is config-file only.
 - `gap_threshold_secs`: must be finite + positive.
 - `idle_disconnect_timeout_secs`: must be finite + positive.
 

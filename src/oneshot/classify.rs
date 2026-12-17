@@ -35,6 +35,7 @@ fn classify_core(err: &CoreError) -> i32 {
 		// Auth / login family — camera rejected our credentials, or
 		// login handshake returned an error status.
 		CoreError::CameraLoginFail
+		| CoreError::CameraLoginBusy { .. }
 		| CoreError::AuthFailed
 		// Discovery family — no reply, register refused us, relay
 		// lookup failed, no dmap / no dev from reolink servers.

@@ -153,6 +153,76 @@ pub fn clone_user_action(a: &Option<cli::UserAction>) -> anyhow::Result<oneshot:
 	Ok(action)
 }
 
+/// Translate [`crate::cli::EmailFlags`] into the oneshot
+/// [`crate::oneshot::email_cmd::Edit`].
+///
+/// The credential is resolved here, before the connection is made: `resolve` may
+/// block on a terminal prompt, and a prompt that appears after the camera has been
+/// woken is a prompt answered against an open wake window. That is one improvement
+/// on the `users` path, which resolves inside dispatch.
+///
+/// Blocking I/O, so tests pass `password` / `password_stdin: false` to stay off
+/// stdin.
+pub fn email_edit(flags: &cli::EmailFlags) -> anyhow::Result<oneshot::email_cmd::Edit> {
+	use oneshot::email_cmd::{Edit, Schedule};
+	use oneshot::password_source::{self, PROMPT_EMAIL};
+
+	// Both spellings of "here is the password" is a contradiction only the operator
+	// can settle, and guessing which one a script meant risks storing the wrong
+	// credential on a camera that will happily accept either.
+	let password = match (flags.password.clone(), flags.password_stdin) {
+		(Some(_), true) => {
+			return Err(oneshot::errors::UsageError::new(
+				"pass the SMTP credential either as --password SECRET or on stdin with \
+					--password-stdin, not both: which one should be stored?",
+			)
+			.into());
+		}
+		(Some(p), false) => Some(p),
+		// An empty stdin is not "an empty password" — it is the operator forgetting to
+		// pipe anything, and storing "" would clear a working credential.
+		(None, true) => Some(password_source::resolve(None, PROMPT_EMAIL)?),
+		(None, false) => None,
+	};
+
+	// The recipient list is a set: `None` means "leave the three slots alone" and
+	// `Some(vec![])` means "empty them". clap cannot produce the difference (an
+	// absent repeatable flag is an empty Vec), which is what --clear-recipients is for.
+	let to = match (flags.to.clone(), flags.clear_recipients) {
+		(_, false) if flags.to.is_empty() => None,
+		(_, true) if !flags.to.is_empty() => {
+			return Err(oneshot::errors::UsageError::new(
+				"--clear-recipients and --to cannot both be given: one empties the recipient \
+					slots, the other fills them.",
+			)
+			.into());
+		}
+		(_, true) => Some(Vec::new()),
+		(addrs, false) => Some(addrs),
+	};
+
+	Ok(Edit {
+		server: flags.server.clone(),
+		port: flags.port,
+		user: flags.user.clone(),
+		password,
+		to,
+		nickname: flags.nickname.clone(),
+		attachment: flags.attachment,
+		attachment_type: flags.attachment_type.clone(),
+		text_type: flags.text_type.clone(),
+		ssl: flags.ssl,
+		interval: flags.interval,
+		schedule: flags.schedule.map(|s| match s {
+			cli::EmailScheduleArg::On => Schedule::On,
+			cli::EmailScheduleArg::Off => Schedule::Off,
+			cli::EmailScheduleArg::Always => Schedule::Always,
+		}),
+		test: flags.test,
+		gate: flags.gate,
+	})
+}
+
 /// Deep-clone a [`cli::Command`] value.
 ///
 /// `Command` isn't `Clone` (the clap `Subcommand` variants hold
@@ -180,6 +250,101 @@ pub fn clone_command(cmd: &cli::Command) -> cli::Command {
 		Command::Siren(a) => Command::Siren(clone_oneshot_args(a)),
 		Command::Abilities(a) => Command::Abilities(clone_oneshot_args(a)),
 		Command::Webhook(a) => Command::Webhook(clone_oneshot_args(a)),
+		Command::AudioSettings {
+			common,
+			volume,
+			talk,
+			visitor_volume,
+			loudspeaker,
+			gate,
+		} => Command::AudioSettings {
+			common: clone_oneshot_args(common),
+			volume: *volume,
+			talk: *talk,
+			visitor_volume: *visitor_volume,
+			loudspeaker: *loudspeaker,
+			gate: *gate,
+		},
+		Command::ChimeSettings {
+			common,
+			volume,
+			led,
+			melody,
+			silent,
+			ring,
+		} => Command::ChimeSettings {
+			common: clone_oneshot_args(common),
+			volume: *volume,
+			led: *led,
+			melody: *melody,
+			silent: *silent,
+			ring: *ring,
+		},
+		Command::Settings {
+			common,
+			families,
+			set,
+		} => Command::Settings {
+			common: clone_oneshot_args(common),
+			families: families.clone(),
+			set: set.clone(),
+		},
+		Command::IrLed { common, state } => Command::IrLed {
+			common: clone_oneshot_args(common),
+			state: *state,
+		},
+		Command::Time(a) => Command::Time(clone_oneshot_args(a)),
+		Command::Link(a) => Command::Link(clone_oneshot_args(a)),
+		Command::Support(a) => Command::Support(clone_oneshot_args(a)),
+		Command::Streams(a) => Command::Streams(clone_oneshot_args(a)),
+		Command::Zoom(a) => Command::Zoom(clone_oneshot_args(a)),
+		Command::Email { common, flags } => Command::Email {
+			common: clone_oneshot_args(common),
+			flags: flags.clone(),
+		},
+		Command::LightSchedule(a) => Command::LightSchedule(clone_oneshot_args(a)),
+		Command::Uid(a) => Command::Uid(clone_oneshot_args(a)),
+		Command::Ping(a) => Command::Ping(clone_oneshot_args(a)),
+		Command::TalkAbility(a) => Command::TalkAbility(clone_oneshot_args(a)),
+		Command::Talk {
+			common,
+			file,
+			raw,
+			header,
+		} => Command::Talk {
+			common: clone_oneshot_args(common),
+			file: file.clone(),
+			raw: *raw,
+			header: header.clone(),
+		},
+		Command::AudioBridge {
+			common,
+			idle,
+			header,
+			input,
+			gain,
+		} => Command::AudioBridge {
+			common: clone_oneshot_args(common),
+			idle: *idle,
+			header: header.clone(),
+			input: input.clone(),
+			gain: *gain,
+		},
+		Command::AudioCheck {
+			file,
+			raw,
+			header,
+			compare,
+			block_length,
+			bench,
+		} => Command::AudioCheck {
+			file: file.clone(),
+			raw: *raw,
+			header: header.clone(),
+			compare: *compare,
+			block_length: *block_length,
+			bench: *bench,
+		},
 		Command::Snapshot {
 			common,
 			output,
@@ -1047,5 +1212,193 @@ mod tests {
 		assert_eq!(exit_code_to_kind(EXIT_INTERRUPTED), "interrupted");
 		assert_eq!(exit_code_to_kind(0), "internal");
 		assert_eq!(exit_code_to_kind(999), "internal");
+	}
+
+	// ── email_edit: the argv shape into the engine's `Edit` ───────────────────
+
+	fn flags() -> cli::EmailFlags {
+		cli::EmailFlags {
+			server: None,
+			port: None,
+			user: None,
+			password: None,
+			password_stdin: false,
+			to: vec![],
+			clear_recipients: false,
+			nickname: None,
+			attachment: None,
+			attachment_type: None,
+			text_type: None,
+			ssl: None,
+			interval: None,
+			schedule: None,
+			test: false,
+			gate: false,
+		}
+	}
+
+	#[test]
+	fn email_edit_of_a_bare_read_sets_nothing() {
+		let edit = email_edit(&flags()).expect("no arguments is a legal read");
+		assert!(edit.is_read_only());
+		assert!(!edit.test);
+		// The ability gate is lifted by default: this family under-reports, and the
+		// answer to cmd 42 is the only proof of support that counts. `--gate` is the
+		// opt-in back to the veto.
+		assert!(!edit.gate, "the gate must be off unless --gate was passed");
+		assert!(edit.to.is_none(), "no --to means leave the slots alone");
+	}
+
+	#[test]
+	fn email_edit_passes_every_field_through() {
+		let f = cli::EmailFlags {
+			server: Some("smtp.example.com".into()),
+			port: Some(465),
+			user: Some("login".into()),
+			password: Some("secret".into()),
+			to: vec!["a@example.com".into(), "b@example.com".into()],
+			nickname: Some("Door".into()),
+			attachment: Some(1),
+			attachment_type: Some("picture".into()),
+			text_type: Some("text".into()),
+			ssl: Some(1),
+			interval: Some(30),
+			schedule: Some(cli::EmailScheduleArg::Off),
+			test: true,
+			gate: true,
+			..flags()
+		};
+		let edit = email_edit(&f).expect("a full set of overrides is legal");
+		assert_eq!(edit.server.as_deref(), Some("smtp.example.com"));
+		assert_eq!(edit.port, Some(465));
+		assert_eq!(edit.user.as_deref(), Some("login"));
+		assert_eq!(edit.password.as_deref(), Some("secret"));
+		assert_eq!(
+			edit.to.as_deref(),
+			Some(&["a@example.com".to_string(), "b@example.com".to_string()][..])
+		);
+		assert_eq!(edit.nickname.as_deref(), Some("Door"));
+		assert_eq!((edit.attachment, edit.ssl), (Some(1), Some(1)));
+		assert_eq!(edit.attachment_type.as_deref(), Some("picture"));
+		assert_eq!(edit.text_type.as_deref(), Some("text"));
+		assert_eq!(edit.interval, Some(30));
+		assert_eq!(edit.schedule, Some(oneshot::email_cmd::Schedule::Off));
+		assert!(edit.test);
+		assert!(edit.gate);
+	}
+
+	#[test]
+	fn email_edit_maps_each_schedule_word_to_the_switch_it_names() {
+		for (arg, want) in [
+			(cli::EmailScheduleArg::On, oneshot::email_cmd::Schedule::On),
+			(
+				cli::EmailScheduleArg::Off,
+				oneshot::email_cmd::Schedule::Off,
+			),
+			(
+				cli::EmailScheduleArg::Always,
+				oneshot::email_cmd::Schedule::Always,
+			),
+		] {
+			let f = cli::EmailFlags {
+				schedule: Some(arg),
+				..flags()
+			};
+			assert_eq!(email_edit(&f).unwrap().schedule, Some(want));
+		}
+	}
+
+	#[test]
+	fn email_edit_refuses_two_spellings_of_the_same_credential() {
+		// Which one a script meant is not guessable: storing the wrong credential on
+		// a camera that accepts either is worse than refusing. The check runs before
+		// anything reads stdin, so this cannot hang.
+		let f = cli::EmailFlags {
+			password: Some("argv-one".into()),
+			password_stdin: true,
+			..flags()
+		};
+		let err = email_edit(&f).expect_err("both at once is a contradiction");
+		let msg = format!("{err:#}");
+		assert!(msg.contains("--password-stdin"), "{msg}");
+		assert!(msg.contains("--password"), "{msg}");
+	}
+
+	#[test]
+	fn email_edit_tells_an_absent_recipient_list_from_a_cleared_one() {
+		// clap cannot distinguish "no --to" from "--to with nothing", because an
+		// absent repeatable flag is an empty Vec. That difference is the whole
+		// semantics of the field, so --clear-recipients carries it.
+		assert_eq!(email_edit(&flags()).unwrap().to, None);
+		let cleared = email_edit(&cli::EmailFlags {
+			clear_recipients: true,
+			..flags()
+		})
+		.unwrap();
+		assert_eq!(cleared.to, Some(vec![]), "empty list, not no list");
+		assert!(
+			cleared.asks_config_write(),
+			"clearing the recipients is a write, not a no-op"
+		);
+	}
+
+	#[test]
+	fn email_edit_refuses_to_fill_and_empty_the_same_slots() {
+		let f = cli::EmailFlags {
+			to: vec!["a@example.com".into()],
+			clear_recipients: true,
+			..flags()
+		};
+		let err = email_edit(&f).expect_err("one fills the slots, the other empties them");
+		assert!(format!("{err:#}").contains("--clear-recipients"));
+	}
+
+	#[test]
+	fn clone_command_round_trips_the_new_variants() {
+		// `clone_command` is hand-rolled because clap's sub-states are not `Clone`; a
+		// variant missing from it silently loses its arguments on the way to the
+		// runner, which for `email` would mean dropping a requested write.
+		let email = cli::Command::Email {
+			common: cli::OneShotArgs {
+				camera: "door".into(),
+			},
+			flags: cli::EmailFlags {
+				server: Some("smtp.example.com".into()),
+				to: vec!["a@example.com".into()],
+				test: true,
+				..flags()
+			},
+		};
+		match clone_command(&email) {
+			cli::Command::Email { common, flags } => {
+				assert_eq!(common.camera, "door");
+				assert_eq!(flags.server.as_deref(), Some("smtp.example.com"));
+				assert_eq!(flags.to, vec!["a@example.com".to_string()]);
+				assert!(flags.test);
+			}
+			_ => panic!("the email variant lost its shape"),
+		}
+		// The three single-camera variants keep their camera name: dropping it on the
+		// way to the runner would aim the command at the wrong camera.
+		for want in ["yard", "uid-cam", "sleeping"] {
+			for made in [
+				cli::Command::LightSchedule(cli::OneShotArgs {
+					camera: want.into(),
+				}),
+				cli::Command::Uid(cli::OneShotArgs {
+					camera: want.into(),
+				}),
+				cli::Command::Ping(cli::OneShotArgs {
+					camera: want.into(),
+				}),
+			] {
+				match clone_command(&made) {
+					cli::Command::LightSchedule(a) => assert_eq!(a.camera, want),
+					cli::Command::Uid(a) => assert_eq!(a.camera, want),
+					cli::Command::Ping(a) => assert_eq!(a.camera, want),
+					_ => panic!("a single-camera variant lost its shape"),
+				}
+			}
+		}
 	}
 }

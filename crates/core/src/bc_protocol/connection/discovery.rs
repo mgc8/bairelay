@@ -54,6 +54,10 @@ struct ConnectResult {
 	nc: Option<i64>,
 	/// sigV3 ECDHE offer (`pl` line) from the handshake (account cameras only).
 	pl: Option<String>,
+	/// Negotiated timing block from the `D2C_C_R` reply (`<timer>`), if
+	/// the camera sent one. `None` on non-direct paths — the default
+	/// heartbeat cadence applies then.
+	timer: Option<Timer>,
 }
 
 #[derive(Debug, Clone)]
@@ -405,7 +409,7 @@ impl Discoverer {
 			msg.tid
 		);
 
-		let (camera_address, camera_id, nc, pl) = self
+		let (camera_address, camera_id, nc, pl, timer) = self
 			.retry_send(msg, addr, |bc, addr| match bc {
 				UdpDiscovery {
 					tid: _,
@@ -415,6 +419,7 @@ impl Discoverer {
 							cid,
 							ref pl,
 							nc,
+							timer,
 							..
 						}),
 				} if cid == client_id => {
@@ -422,7 +427,8 @@ impl Discoverer {
 					// Carry the sigV3 handshake nonce + ECDHE offer out to the
 					// login layer (the sigV3 login is keyed by these). No
 					// globals — they ride the per-camera DiscoveryResult.
-					Some((addr, did, nc, pl.clone()))
+					// The negotiated <timer> rides there too (hb cadence).
+					Some((addr, did, nc, pl.clone(), timer))
 				}
 				n => {
 					log::debug!("Got unexpected reply: {:?}", n);
@@ -445,6 +451,7 @@ impl Discoverer {
 			sid: 0,
 			nc,
 			pl,
+			timer: Some(timer),
 		};
 		self.keep_alive_device(tid, &result).await;
 
@@ -731,6 +738,7 @@ impl Discoverer {
 			// Relay/map/remote paths don't carry a sigV3 handshake.
 			nc: None,
 			pl: None,
+			timer: None,
 		};
 
 		// Confirm local to register
@@ -844,6 +852,7 @@ impl Discoverer {
 			// Relay/map/remote paths don't carry a sigV3 handshake.
 			nc: None,
 			pl: None,
+			timer: None,
 		};
 
 		// Confirm map to register
@@ -902,6 +911,7 @@ impl Discoverer {
 			// Relay/map/remote paths don't carry a sigV3 handshake.
 			nc: None,
 			pl: None,
+			timer: None,
 		};
 
 		let permit = self
@@ -984,6 +994,7 @@ impl Discoverer {
 			// Relay/map/remote paths don't carry a sigV3 handshake.
 			nc: None,
 			pl: None,
+			timer: None,
 		};
 
 		// Confirm relay to register
@@ -1013,7 +1024,18 @@ impl Discoverer {
 		let camera_id = connect_result.camera_id;
 		let addr = connect_result.addr;
 		let mut sender = ArcFramedSocket::new(self.socket.clone(), BcUdpCodex::new());
-		let mut interval = interval(Duration::from_secs(1));
+		// The camera's negotiated `<timer><hb>` sets the outgoing C2D_HB
+		// cadence when it sent one on a direct connect; the default stays
+		// the 1 s nodelink cadence (BcUdpStream.ts:1769-1778). `hb` is
+		// milliseconds — nodelink's sample carries 20000.
+		let hb_interval = connect_result
+			.timer
+			.as_ref()
+			.and_then(Timer::heartbeat_ms)
+			.map(Duration::from_millis)
+			.filter(|d| *d >= Duration::from_secs(1))
+			.unwrap_or(Duration::from_secs(1));
+		let mut interval = interval(hb_interval);
 		let thread_cancel = self.cancel.clone();
 		self.handle.write().await.spawn(async move {
 			tokio::select! {
@@ -1255,6 +1277,7 @@ impl Discovery {
 			addr: connect_result.addr,
 			camera_id: connect_result.camera_id,
 			client_id: connect_result.client_id,
+			timer: connect_result.timer,
 		})
 	}
 
@@ -1288,6 +1311,7 @@ impl Discovery {
 			addr: connect_result.addr,
 			client_id: self.client_id,
 			camera_id: connect_result.camera_id,
+			timer: connect_result.timer,
 		})
 	}
 
@@ -1311,6 +1335,7 @@ impl Discovery {
 			addr: connect_result.addr,
 			client_id: self.client_id,
 			camera_id: connect_result.camera_id,
+			timer: connect_result.timer,
 		})
 	}
 
@@ -1331,6 +1356,7 @@ impl Discovery {
 			addr: connect_result.addr,
 			client_id: self.client_id,
 			camera_id: connect_result.camera_id,
+			timer: connect_result.timer,
 		})
 	}
 }
@@ -1509,6 +1535,32 @@ async fn connect() -> Result<UdpSocket> {
 	Ok(socket)
 }
 
+/// Where a local discovery broadcast has to go: the global broadcast address plus
+/// each interface's own broadcast address, once per port.
+///
+/// Published for the one caller that has to speak discovery without a uid — the
+/// binary's startup scan, which cannot look a camera up because looking one up is
+/// what it is trying to avoid. Which addresses reach the LAN is a property of the
+/// host's interfaces, not of that caller, so the list is derived here instead of
+/// being rebuilt there: a second implementation would be free to drift, and the
+/// day it did, the scan would quietly stop covering the network it claims to
+/// cover while still reporting that nothing answered.
+pub fn broadcast_destinations(ports: &[u16]) -> Result<Vec<SocketAddr>> {
+	get_broadcasts(ports)
+}
+
+/// A socket able to send [`broadcast_destinations`]: bound inside the port range
+/// discovery uses, with `SO_BROADCAST` set.
+///
+/// Same reasoning as for the destinations. The bind range is not incidental — it
+/// is where a camera has been seen to expect a client, and a firewall opened for
+/// discovery is opened for it — so a scan that bound its own socket elsewhere
+/// could send the right packet from a port the camera's own rules drop, and fail
+/// in a way that looks like an empty network.
+pub async fn broadcast_socket() -> Result<UdpSocket> {
+	connect().await
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
 	//! Scripted `CameraDiscoverer` for driving `find_camera_with_discoverer`
@@ -1594,6 +1646,7 @@ pub(crate) mod test_support {
 			camera_id: 2,
 			nc: None,
 			pl: None,
+			timer: None,
 		}
 	}
 
@@ -1607,6 +1660,7 @@ pub(crate) mod test_support {
 			camera_id: 2,
 			nc: Some(42),
 			pl: Some("V=1;P2=v3;P4=k".to_string()),
+			timer: None,
 		};
 		assert_eq!(
 			dr.take_sigv3_handshake(),

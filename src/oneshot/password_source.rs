@@ -1,5 +1,5 @@
-//! Resolve the password value for `bairelay users add` /
-//! `bairelay users password`.
+//! Resolve the password value for `bairelay users add`,
+//! `bairelay users password` and `bairelay email --password-stdin`.
 //!
 //! Operators can pass the password as a positional argv (legacy /
 //! drop-in compat) or omit it, in which case bairelay prompts on a
@@ -21,6 +21,10 @@ use crate::oneshot::errors::UsageError;
 pub const PROMPT_ADD: &str = "New user password: ";
 /// Default prompt for `users password`.
 pub const PROMPT_PASSWORD: &str = "New password: ";
+/// Default prompt for `email --password-stdin`. Worded as the credential it is,
+/// because the same helper serves camera logins: a prompt that says "New password"
+/// while asking for an SMTP credential invites the operator to type the wrong one.
+pub const PROMPT_EMAIL: &str = "SMTP password: ";
 
 /// Resolve the operator's password. If `provided` is `Some`, validate
 /// non-empty and return it as-is (legacy positional path). If `None`,
