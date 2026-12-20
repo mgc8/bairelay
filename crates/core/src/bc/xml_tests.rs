@@ -127,6 +127,7 @@ fn xml_battery_info_roundtrip_preserves_all_fields() {
 	assert_eq!(bi.adapter_status, "solarPanel");
 	assert_eq!(bi.voltage, 4150);
 	assert_eq!(bi.current, -250);
+	assert_eq!(bi.temperature, Some(25));
 	assert_eq!(bi.battery_percent, 87);
 }
 
@@ -148,6 +149,7 @@ fn xml_battery_info_tolerates_missing_optional_fields() {
 	assert_eq!(bi.channel_id, 0);
 	assert_eq!(bi.charge_status, "");
 	assert_eq!(bi.adapter_status, "");
+	assert_eq!(bi.temperature, None);
 }
 
 #[test]

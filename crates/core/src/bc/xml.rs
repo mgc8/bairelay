@@ -1231,9 +1231,9 @@ pub struct BatteryInfo {
 	/// Current
 	#[serde(default)]
 	pub current: i32,
-	/// Temperture
-	#[serde(default)]
-	pub temperature: i32,
+	/// Temperature in °C; `None` when the camera omits it
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub temperature: Option<i32>,
 	/// % charge from 0-100
 	#[serde(default, rename = "batteryPercent")]
 	pub battery_percent: u32,
@@ -2819,7 +2819,7 @@ fn test_battery_info_missing_fields() {
 	assert_eq!(bi.adapter_status, "");
 	assert_eq!(bi.voltage, 0);
 	assert_eq!(bi.current, 0);
-	assert_eq!(bi.temperature, 0);
+	assert_eq!(bi.temperature, None);
 	assert_eq!(bi.low_power, 0);
 	assert_eq!(bi.battery_version, 0);
 }

@@ -45,13 +45,16 @@ impl BcCamera {
 									println!(
 										"==Battery==\n\
                                     Charge: {}%,\n\
-                                    Temperature: {}°C,\n\
+                                    Temperature: {},\n\
                                     LowPower: {},\n\
                                     Adapter: {},\n\
                                     ChargeStatus: {},\n\
                                     ",
 										battery.battery_percent,
-										battery.temperature,
+										battery.temperature.map_or_else(
+											|| "unknown".to_string(),
+											|t| format!("{t}°C")
+										),
 										if battery.low_power == 1 {
 											"true"
 										} else {
@@ -149,7 +152,7 @@ mod tests {
 					BcXml {
 						battery_info: Some(BatteryInfo {
 							battery_percent: 73,
-							temperature: 21,
+							temperature: Some(21),
 							charge_status: "chargeComplete".to_string(),
 							..Default::default()
 						}),
@@ -166,7 +169,7 @@ mod tests {
 			.await
 			.expect("battery_info should succeed");
 		assert_eq!(info.battery_percent, 73);
-		assert_eq!(info.temperature, 21);
+		assert_eq!(info.temperature, Some(21));
 		assert_eq!(info.charge_status, "chargeComplete");
 	}
 
@@ -210,7 +213,7 @@ mod tests {
 				battery_list: Some(BatteryList {
 					battery_info: vec![BatteryInfo {
 						battery_percent: 55,
-						temperature: 25,
+						temperature: Some(25),
 						low_power: 1,
 						adapter_status: "charging".into(),
 						charge_status: "chargeNormal".into(),
