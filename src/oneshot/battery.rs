@@ -14,6 +14,8 @@ pub async fn run(cam: &dyn CameraDriver) -> Result<Outcome> {
 		voltage_mv: info.voltage.max(0) as u32,
 		charge_status: info.charge_status,
 		low_power: info.low_power != 0,
+		temperature_c: info.temperature,
+		adapter_status: Some(info.adapter_status).filter(|a| !a.is_empty()),
 	})
 }
 
@@ -31,6 +33,8 @@ mod tests {
 					battery_percent: 87,
 					voltage: 3942,
 					charge_status: "charging".into(),
+					adapter_status: "solarPanel".into(),
+					temperature: Some(11),
 					low_power: 0,
 					..Default::default()
 				})
@@ -44,6 +48,8 @@ mod tests {
 				voltage_mv: 3942,
 				charge_status: "charging".into(),
 				low_power: false,
+				temperature_c: Some(11),
+				adapter_status: Some("solarPanel".into()),
 			}
 		);
 	}
@@ -70,6 +76,28 @@ mod tests {
 		};
 		assert_eq!(percent, 100);
 		assert!(low_power);
+	}
+
+	#[tokio::test]
+	async fn battery_missing_temperature_and_adapter_are_none() {
+		let fake = FakeCameraBuilder::new()
+			.with_battery_info(|| {
+				Ok(BatteryInfo {
+					battery_percent: 50,
+					..Default::default()
+				})
+			})
+			.build();
+		let Outcome::Battery {
+			temperature_c,
+			adapter_status,
+			..
+		} = run(&*fake).await.unwrap()
+		else {
+			panic!("wrong variant");
+		};
+		assert_eq!(temperature_c, None);
+		assert_eq!(adapter_status, None);
 	}
 
 	#[tokio::test]

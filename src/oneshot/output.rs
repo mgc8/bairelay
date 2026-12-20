@@ -29,6 +29,10 @@ pub enum Outcome {
 		voltage_mv: u32,
 		charge_status: String,
 		low_power: bool,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		temperature_c: Option<i32>,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		adapter_status: Option<String>,
 	},
 	Floodlight {
 		state: bool,
@@ -169,12 +173,18 @@ fn format_human(outcome: &Outcome) -> (String, String) {
 			voltage_mv,
 			charge_status,
 			low_power,
+			temperature_c,
+			adapter_status,
 		} => (
 			format!(
-				"Battery: {}% ({:.2} V, charge={}, low_power={})\n",
+				"Battery: {}% ({:.2} V, {}charge={}, {}low_power={})\n",
 				percent,
 				*voltage_mv as f32 / 1000.0,
+				temperature_c.map_or(String::new(), |t| format!("{t} °C, ")),
 				charge_status,
+				adapter_status
+					.as_ref()
+					.map_or(String::new(), |a| format!("adapter={a}, ")),
 				low_power
 			),
 			String::new(),
@@ -527,13 +537,36 @@ mod tests {
 			voltage_mv: 3940,
 			charge_status: "none".into(),
 			low_power: false,
+			temperature_c: Some(11),
+			adapter_status: Some("solarPanel".into()),
 		};
 		let (stdout, stderr) = format_success(Mode::Human, &r);
 		assert_eq!(
 			stdout,
-			"Battery: 87% (3.94 V, charge=none, low_power=false)\n"
+			"Battery: 87% (3.94 V, 11 °C, charge=none, adapter=solarPanel, low_power=false)\n"
 		);
 		assert_eq!(stderr, "");
+	}
+
+	#[test]
+	fn battery_omits_fields_the_camera_did_not_send() {
+		let r = Outcome::Battery {
+			percent: 87,
+			voltage_mv: 3940,
+			charge_status: "none".into(),
+			low_power: false,
+			temperature_c: None,
+			adapter_status: None,
+		};
+		let (stdout, _) = format_success(Mode::Human, &r);
+		assert_eq!(
+			stdout,
+			"Battery: 87% (3.94 V, charge=none, low_power=false)\n"
+		);
+		let (stdout, _) = format_success(Mode::Json, &r);
+		let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+		assert!(parsed.get("temperature_c").is_none(), "{parsed}");
+		assert!(parsed.get("adapter_status").is_none(), "{parsed}");
 	}
 
 	#[test]
@@ -543,6 +576,8 @@ mod tests {
 			voltage_mv: 3940,
 			charge_status: "none".into(),
 			low_power: false,
+			temperature_c: Some(-3),
+			adapter_status: Some("none".into()),
 		};
 		let (stdout, stderr) = format_success(Mode::Json, &r);
 		let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -556,6 +591,8 @@ mod tests {
 		);
 		assert_eq!(parsed["charge_status"], "none");
 		assert_eq!(parsed["low_power"], false);
+		assert_eq!(parsed["temperature_c"], -3);
+		assert_eq!(parsed["adapter_status"], "none");
 		assert!(parsed.get("kind").is_none());
 		assert_eq!(stderr, "");
 	}
